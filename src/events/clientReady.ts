@@ -19,6 +19,7 @@ import { refreshTicketPanelMessage } from '../services/tickets.js';
 import { reconcileStaffNicknames } from '../services/staffNicknames.js';
 import { reconcileAllRoleBranches } from '../services/roleBranchService.js';
 import { reconcileEmailAccounts } from '../services/emailService.js';
+import { runEmailVerificationPoll, startEmailVerificationPoller } from '../services/emailUi.js';
 import { syncGuildSlashCommands } from '../services/slashSync.js';
 import { inviteTracker } from '../services/inviteTracker.js';
 import { initializeLogIntegrity, startLogIntegrityMonitoring } from '../services/logIntegrity.js';
@@ -62,6 +63,8 @@ export async function execute(client: Client) {
     await reconcileAllRoleBranches(guild).then(result => console.log('[role-branch] Startup reconciliation:', JSON.stringify(result))).catch(error => console.error('[role-branch] Startup reconciliation failed:', error.message));
     await reconcileStaffNicknames(guild).then(result => console.log('[staff-nicknames] Startup reconciliation:', JSON.stringify(result))).catch(error => console.error('[staff-nicknames] Startup reconciliation failed:', error.message));
     await reconcileEmailAccounts(guild).then(result => console.log('[email] Startup reconciliation:', JSON.stringify(result))).catch(error => console.error('[email] Startup reconciliation failed:', error.message));
+    await runEmailVerificationPoll(client).catch(error => console.warn('[email] Startup verification poll failed:', error instanceof Error ? error.message : String(error)));
+    startEmailVerificationPoller(client);
   }
 
   // Restarted via =restart / restart command: the new instance boots with

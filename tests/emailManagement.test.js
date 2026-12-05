@@ -26,7 +26,11 @@ const {
   setCloudflareEmailClientForTests,
   syncMemberEmailOnRoleUpdate,
 } = await import('../src/services/emailService.js');
-const { EMAIL_INPUT_ID } = await import('../src/services/emailUi.js');
+const {
+  EMAIL_INPUT_ID,
+  runEmailVerificationPoll,
+  stopEmailVerificationPoller,
+} = await import('../src/services/emailUi.js');
 const { execute: executeEmailCommand } = await import('../src/commands/email.js');
 const { execute: handleInteraction } = await import('../src/events/interactionCreate.js');
 
@@ -121,13 +125,19 @@ function createMockCloudflare() {
 
 function makeMember(id, roles = [], bot = false) {
   const roleMap = new Map(roles.map((r) => [r, { id: r, name: r }]));
+  const dms = [];
   return {
     id,
+    dms,
     user: {
       id,
       bot,
       tag: `user_${id}#0001`,
       displayAvatarURL: () => 'https://cdn.discordapp.com/embed/avatars/0.png',
+      send: async (payload) => {
+        dms.push(payload);
+        return payload;
+      },
     },
     roles: {
       cache: roleMap,
@@ -184,6 +194,7 @@ function createHarness() {
 
   const client = {
     user: guild.client.user,
+    guilds: { cache: new Map([[guildId, guild]]) },
     commands: new Map([['email', { execute: executeEmailCommand }]]),
   };
 
@@ -197,6 +208,7 @@ function createHarness() {
         : null;
 
     let reply = null;
+    const editReplies = [];
     let modal = null;
     let deferred = false;
     let replied = false;
@@ -238,6 +250,7 @@ function createHarness() {
         replied = true;
         interaction.replied = true;
         reply = { ...payload, deferFlags };
+        editReplies.push(reply);
         return reply;
       },
       reply: async (payload) => {
@@ -252,12 +265,13 @@ function createHarness() {
     };
 
     await handleInteraction(interaction, client);
-    return { reply, modal, deferFlags };
+    return { reply, editReplies, modal, deferFlags };
   }
 
   async function submitModal({ actorId, customId, value }) {
     const actor = membersMap.get(actorId);
     let reply = null;
+    const editReplies = [];
     let deferFlags = 0;
     const interaction = {
       inGuild: () => true,
@@ -284,6 +298,7 @@ function createHarness() {
       editReply: async (payload) => {
         interaction.replied = true;
         reply = { ...payload, deferFlags };
+        editReplies.push(reply);
         return reply;
       },
       reply: async (payload) => {
@@ -293,16 +308,55 @@ function createHarness() {
       },
     };
     await handleInteraction(interaction, client);
-    return { reply, deferFlags };
+    return { reply, editReplies, deferFlags };
   }
 
-  return { guild, membersMap, auditMessages, runSlash, submitModal };
+  async function clickButton({ actorId, customId }) {
+    const actor = membersMap.get(actorId);
+    let reply = null;
+    let updatedInPlace = false;
+    const interaction = {
+      inGuild: () => true,
+      isButton: () => true,
+      isModalSubmit: () => false,
+      isStringSelectMenu: () => false,
+      isUserSelectMenu: () => false,
+      isChatInputCommand: () => false,
+      isRepliable: () => true,
+      customId,
+      guildId,
+      guild,
+      user: actor.user,
+      member: actor,
+      deferred: false,
+      replied: false,
+      deferUpdate: async () => {
+        interaction.deferred = true;
+        updatedInPlace = true;
+      },
+      editReply: async (payload) => {
+        interaction.replied = true;
+        reply = payload;
+        return reply;
+      },
+      reply: async (payload) => {
+        interaction.replied = true;
+        reply = payload;
+        return reply;
+      },
+    };
+    await handleInteraction(interaction, client);
+    return { reply, updatedInPlace };
+  }
+
+  return { client, guild, membersMap, auditMessages, runSlash, submitModal, clickButton };
 }
 
 const mockCf = createMockCloudflare();
 setCloudflareEmailClientForTests(mockCf);
 
 function clearEmailDb() {
+  stopEmailVerificationPoller();
   db.exec('DELETE FROM email_accounts; DELETE FROM email_audit_logs; DELETE FROM authority_incidents;');
   mockCf.reset();
 }
@@ -548,6 +602,44 @@ test('demote off team deletes rule and record permanently, while OAI investigati
   assert.equal(mockCf.rules.has(devRuleId), false);
 });
 
+test('auto-sync updates /email status immediately and background poller updates open cards without clicking verify', async () => {
+  clearEmailDb();
+  const h = createHarness();
+
+  await h.runSlash({ actorId: ownerId, sub: 'assign', targetUserId: staffUserId, alias: 'autostatus' });
+  await h.submitModal({ actorId: staffUserId, customId: 'email:claim_modal', value: 'auto1@example.net' });
+
+  // Running /email status while still unverified shows PENDING_VERIFICATION and registers live card watcher
+  const statusPending = await h.runSlash({ actorId: staffUserId, sub: 'status' });
+  assert.match(JSON.stringify(statusPending.reply.components[0].toJSON()), /PENDING_VERIFICATION/);
+  assert.equal(statusPending.editReplies.length, 1);
+
+  // Simulate user clicking Cloudflare's email confirmation link; background poller updates the open card in-place!
+  mockCf.markVerified('auto1@example.net');
+  const activatedCount = await runEmailVerificationPoll(h.client);
+  assert.equal(activatedCount, 1);
+  assert.equal(getEmailAccountByUser(guildId, staffUserId).status, 'ACTIVE');
+  assert.equal(statusPending.editReplies.length, 2);
+  assert.match(JSON.stringify(statusPending.editReplies[1].components[0].toJSON()), /Verified automatically via Cloudflare/);
+  assert.match(JSON.stringify(statusPending.editReplies[1].components[0].toJSON()), /Forwarding live/);
+
+  // Running /email status right after Cloudflare verifies a pending destination auto-activates synchronously without clicking Verify Now!
+  await h.runSlash({ actorId: ownerId, sub: 'assign', targetUserId: devUserId, alias: 'autodirect' });
+  await h.submitModal({ actorId: devUserId, customId: 'email:claim_modal', value: 'auto2@example.net' });
+  mockCf.markVerified('auto2@example.net');
+  const statusAuto = await h.runSlash({ actorId: devUserId, sub: 'status' });
+  assert.equal(getEmailAccountByUser(guildId, devUserId).status, 'ACTIVE');
+  assert.match(JSON.stringify(statusAuto.reply.components[0].toJSON()), /Forwarding live/);
+  assert.equal(JSON.stringify(statusAuto.reply.components[0].toJSON()).includes('Verify Now'), false);
+
+  // Clicking Verify Now button on a pending card updates the existing card in-place via deferUpdate
+  await h.submitModal({ actorId: devUserId, customId: 'email:change_modal', value: 'auto3@example.net' });
+  mockCf.markVerified('auto3@example.net');
+  const btnRes = await h.clickButton({ actorId: devUserId, customId: `email:verify:${devUserId}` });
+  assert.equal(btnRes.updatedInPlace, true);
+  assert.match(JSON.stringify(btnRes.reply.components[0].toJSON()), /Destination Updated/);
+});
+
 test('maskEmailAddress formats short and long email addresses privately', () => {
   assert.equal(maskEmailAddress('a@b.io'), 'a***@b***.io');
   assert.equal(maskEmailAddress('nguyen.an@gmail.com'), 'ng***@g***.com');
@@ -555,6 +647,7 @@ test('maskEmailAddress formats short and long email addresses privately', () => 
 });
 
 test.after(() => {
+  stopEmailVerificationPoller();
   setCloudflareEmailClientForTests(null);
   db.close();
   rmSync(testDir, { recursive: true, force: true });

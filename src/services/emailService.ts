@@ -9,6 +9,7 @@ import {
   getEmailAccountByEmail,
   getEmailAccountByUser,
   listEmailAccounts,
+  listPendingEmailAccounts,
   recordEmailAuditLog,
   updateEmailAccount,
 } from '../db.js';
@@ -469,19 +470,127 @@ export async function claimMemberEmail({
   });
 }
 
+export type VerifyEmailResultState = 'verified_activated' | 'verified_changed' | 'pending' | 'already_active';
+
+export type EmailVerificationOutcome = EmailServiceOutcome<{
+  state: VerifyEmailResultState;
+  account: EmailAccountRecord;
+  checkedEmail: string;
+}>;
+
+async function checkPendingAndActivateUnlocked(
+  cf: CloudflareEmailClient,
+  guild: Guild,
+  account: EmailAccountRecord,
+  actorId: string,
+): Promise<EmailVerificationOutcome> {
+  const isPendingChange = Boolean(account.pending_destination_email);
+  const targetDestEmail = isPendingChange ? account.pending_destination_email : account.destination_email;
+  const targetCfDestId = isPendingChange ? account.pending_cf_destination_id : account.cf_destination_id;
+
+  if (!targetDestEmail) {
+    return { ok: false, error: 'No destination address is registered for verification. Run `/email claim`.' };
+  }
+
+  if (account.status === 'ACTIVE' && !isPendingChange) {
+    return { ok: true, state: 'already_active', account, checkedEmail: account.destination_email ?? targetDestEmail };
+  }
+
+  try {
+    const address =
+      (targetCfDestId ? await cf.getDestinationAddress(targetCfDestId) : null) ??
+      (await cf.findDestinationAddressByEmail(targetDestEmail));
+
+    if (!address) {
+      return {
+        ok: false,
+        error: 'Cloudflare could not find your pending destination address. Re-submit it using `/email claim` or `/email change`.',
+      };
+    }
+
+    if (!address.verified) {
+      return { ok: true, state: 'pending', account, checkedEmail: address.email };
+    }
+
+    const now = Date.now();
+    const oldDestEmail = account.destination_email;
+    const oldDestId = account.cf_destination_id;
+
+    const ruleId = await ensureManagedRuleForAccount(cf, account, account.email, address.email, true);
+    const updated = updateEmailAccount(guild.id, account.user_id, {
+      destination_email: address.email,
+      cf_destination_id: address.id,
+      cf_rule_id: ruleId,
+      pending_destination_email: null,
+      pending_cf_destination_id: null,
+      status: 'ACTIVE',
+      verified_at: now,
+      activated_at: account.activated_at ?? now,
+    });
+    if (!updated) throw new Error('Email account vanished during verification');
+
+    await writeEmailAudit({
+      guild,
+      eventType: 'EMAIL_VERIFIED',
+      actorId,
+      targetId: account.user_id,
+      email: updated.email,
+      destinationMasked: maskEmailAddress(address.email),
+      result: 'SUCCESS',
+      detail: isPendingChange ? 'New destination address verified' : 'Destination address verified',
+    });
+
+    if (isPendingChange) {
+      await writeEmailAudit({
+        guild,
+        eventType: 'EMAIL_CHANGED',
+        actorId,
+        targetId: account.user_id,
+        email: updated.email,
+        destinationMasked: maskEmailAddress(address.email),
+        result: 'SUCCESS',
+        detail: 'Forwarding rule updated to verified destination address',
+      });
+      if (oldDestEmail && oldDestEmail !== address.email) {
+        await cleanupUnusedDestinationAddress(cf, guild.id, oldDestEmail, oldDestId, account.user_id);
+      }
+      return { ok: true, state: 'verified_changed', account: updated, checkedEmail: address.email };
+    }
+
+    await writeEmailAudit({
+      guild,
+      eventType: 'EMAIL_ACTIVATED',
+      actorId,
+      targetId: account.user_id,
+      email: updated.email,
+      destinationMasked: maskEmailAddress(address.email),
+      result: 'SUCCESS',
+      detail: 'Cloudflare routing rule created and enabled',
+    });
+
+    return { ok: true, state: 'verified_activated', account: updated, checkedEmail: address.email };
+  } catch (error) {
+    await writeEmailAudit({
+      guild,
+      eventType: 'EMAIL_VERIFIED',
+      actorId,
+      targetId: account.user_id,
+      email: account.email,
+      destinationMasked: maskEmailAddress(targetDestEmail),
+      result: 'FAILED',
+      detail: error instanceof Error ? error.message : String(error),
+    });
+    return { ok: false, error: formatCloudflareFailure('Could not verify or activate email routing', error) };
+  }
+}
+
 export async function verifyMemberEmail({
   guild,
   member,
 }: {
   guild: Guild;
   member: GuildMember;
-}): Promise<
-  EmailServiceOutcome<{
-    state: 'verified_activated' | 'verified_changed' | 'pending' | 'already_active';
-    account: EmailAccountRecord;
-    checkedEmail: string;
-  }>
-> {
+}): Promise<EmailVerificationOutcome> {
   if (!isEligibleTeamMember(member, guild)) {
     return { ok: false, error: 'Only Staff Team and Development Team members can verify an email.' };
   }
@@ -501,106 +610,61 @@ export async function verifyMemberEmail({
     if (account.status === 'SUSPENDED') {
       return { ok: false, error: 'Your email assignment is currently `SUSPENDED` and cannot be activated.' };
     }
-
-    const isPendingChange = Boolean(account.pending_destination_email);
-    const targetDestEmail = isPendingChange ? account.pending_destination_email : account.destination_email;
-    const targetCfDestId = isPendingChange ? account.pending_cf_destination_id : account.cf_destination_id;
-
-    if (!targetDestEmail) {
-      return { ok: false, error: 'No destination address is registered for verification. Run `/email claim`.' };
-    }
-
-    if (account.status === 'ACTIVE' && !isPendingChange) {
-      return { ok: true, state: 'already_active', account, checkedEmail: account.destination_email ?? targetDestEmail };
-    }
-
-    try {
-      const address =
-        (targetCfDestId ? await cf.getDestinationAddress(targetCfDestId) : null) ??
-        (await cf.findDestinationAddressByEmail(targetDestEmail));
-
-      if (!address) {
-        return {
-          ok: false,
-          error: 'Cloudflare could not find your pending destination address. Re-submit it using `/email claim` or `/email change`.',
-        };
-      }
-
-      if (!address.verified) {
-        return { ok: true, state: 'pending', account, checkedEmail: address.email };
-      }
-
-      const now = Date.now();
-      const oldDestEmail = account.destination_email;
-      const oldDestId = account.cf_destination_id;
-
-      const ruleId = await ensureManagedRuleForAccount(cf, account, account.email, address.email, true);
-      const updated = updateEmailAccount(guild.id, member.id, {
-        destination_email: address.email,
-        cf_destination_id: address.id,
-        cf_rule_id: ruleId,
-        pending_destination_email: null,
-        pending_cf_destination_id: null,
-        status: 'ACTIVE',
-        verified_at: now,
-        activated_at: account.activated_at ?? now,
-      });
-      if (!updated) throw new Error('Email account vanished during verification');
-
-      await writeEmailAudit({
-        guild,
-        eventType: 'EMAIL_VERIFIED',
-        actorId: member.id,
-        targetId: member.id,
-        email: updated.email,
-        destinationMasked: maskEmailAddress(address.email),
-        result: 'SUCCESS',
-        detail: isPendingChange ? 'New destination address verified' : 'Destination address verified',
-      });
-
-      if (isPendingChange) {
-        await writeEmailAudit({
-          guild,
-          eventType: 'EMAIL_CHANGED',
-          actorId: member.id,
-          targetId: member.id,
-          email: updated.email,
-          destinationMasked: maskEmailAddress(address.email),
-          result: 'SUCCESS',
-          detail: 'Forwarding rule updated to verified destination address',
-        });
-        if (oldDestEmail && oldDestEmail !== address.email) {
-          await cleanupUnusedDestinationAddress(cf, guild.id, oldDestEmail, oldDestId, member.id);
-        }
-        return { ok: true, state: 'verified_changed', account: updated, checkedEmail: address.email };
-      }
-
-      await writeEmailAudit({
-        guild,
-        eventType: 'EMAIL_ACTIVATED',
-        actorId: member.id,
-        targetId: member.id,
-        email: updated.email,
-        destinationMasked: maskEmailAddress(address.email),
-        result: 'SUCCESS',
-        detail: 'Cloudflare routing rule created and enabled',
-      });
-
-      return { ok: true, state: 'verified_activated', account: updated, checkedEmail: address.email };
-    } catch (error) {
-      await writeEmailAudit({
-        guild,
-        eventType: 'EMAIL_VERIFIED',
-        actorId: member.id,
-        targetId: member.id,
-        email: account.email,
-        destinationMasked: maskEmailAddress(targetDestEmail),
-        result: 'FAILED',
-        detail: error instanceof Error ? error.message : String(error),
-      });
-      return { ok: false, error: formatCloudflareFailure('Could not verify or activate email routing', error) };
-    }
+    return checkPendingAndActivateUnlocked(cf, guild, account, member.id);
   });
+}
+
+export async function syncPendingEmailVerification(
+  guild: Guild,
+  userId: string,
+  actorId: string = 'system',
+): Promise<EmailVerificationOutcome | null> {
+  const cf = getCloudflareClient();
+  if (!cf.isConfigured()) return null;
+
+  return withEmailLock(guild.id, userId, async () => {
+    const account = getEmailAccountByUser(guild.id, userId);
+    if (!account || account.status === 'SUSPENDED') return null;
+    if (account.status !== 'PENDING_VERIFICATION' && !account.pending_destination_email) {
+      return null;
+    }
+    return checkPendingAndActivateUnlocked(cf, guild, account, actorId);
+  });
+}
+
+export async function syncAllPendingEmailVerifications(
+  guild: Guild,
+  { actorId = 'system' }: { actorId?: string } = {},
+): Promise<Array<{ state: 'verified_activated' | 'verified_changed'; account: EmailAccountRecord; checkedEmail: string }>> {
+  const cf = getCloudflareClient();
+  if (!cf.isConfigured()) return [];
+
+  const pendingRows = listPendingEmailAccounts(guild.id);
+  const activated: Array<{ state: 'verified_activated' | 'verified_changed'; account: EmailAccountRecord; checkedEmail: string }> = [];
+
+  for (const row of pendingRows) {
+    let member: GuildMember | null = null;
+    try {
+      member = await guild.members.fetch(row.user_id);
+    } catch (error) {
+      const code = (error as { code?: number })?.code;
+      if (code === 10007) {
+        await handleMemberLeaveEmail({ guild, id: row.user_id }).catch(() => {});
+      }
+      continue;
+    }
+
+    if (!isEligibleTeamMember(member, guild)) {
+      await syncMemberEmailOnRoleUpdate(member).catch(() => {});
+      continue;
+    }
+
+    const result = await syncPendingEmailVerification(guild, row.user_id, actorId).catch(() => null);
+    if (result?.ok && (result.state === 'verified_activated' || result.state === 'verified_changed')) {
+      activated.push({ state: result.state, account: result.account, checkedEmail: result.checkedEmail });
+    }
+  }
+  return activated;
 }
 
 export async function changeMemberDestination({

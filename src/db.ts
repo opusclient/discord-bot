@@ -699,6 +699,13 @@ export const listEmailAccounts = (guildId: string, status: EmailLifecycleStatus 
     .all(guildId) as unknown as EmailAccountRecord[];
 };
 
+export const listPendingEmailAccounts = (guildId: string): EmailAccountRecord[] =>
+  db
+    .prepare(
+      "SELECT * FROM email_accounts WHERE guild_id = ? AND status != 'SUSPENDED' AND (status = 'PENDING_VERIFICATION' OR pending_destination_email IS NOT NULL) ORDER BY updated_at ASC, id ASC",
+    )
+    .all(guildId) as unknown as EmailAccountRecord[];
+
 export function createEmailAccount({
   guildId,
   userId,

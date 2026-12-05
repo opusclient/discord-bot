@@ -12,6 +12,8 @@ import {
   renameMemberEmail,
   revokeMemberEmail,
   suspendMemberEmail,
+  syncAllPendingEmailVerifications,
+  syncPendingEmailVerification,
   unsuspendMemberEmail,
   verifyMemberEmail,
 } from '../services/emailService.js';
@@ -21,6 +23,8 @@ import {
   buildEmailListPagePayload,
   buildEmailStatusPayload,
   buildEmailVerifyResultPayload,
+  clearPendingEmailCard,
+  trackPendingEmailCard,
   validateModalPreconditions,
 } from '../services/emailUi.js';
 import { buildV2Payload, errorPayload, infoPayload, quoteLine, ts, withVisibility } from '../utils/embeds.js';
@@ -116,7 +120,7 @@ async function handlePersonalSubcommand(interaction: ChatInputCommandInteraction
   }
 
   if (sub === 'status') {
-    const account = getEmailAccountByUser(interaction.guildId, member.id);
+    let account = getEmailAccountByUser(interaction.guildId, member.id);
     if (!account) {
       await interaction.editReply(
         withVisibility(
@@ -129,9 +133,24 @@ async function handlePersonalSubcommand(interaction: ChatInputCommandInteraction
       );
       return;
     }
+    let autoVerified = false;
+    if (account.status === 'PENDING_VERIFICATION' || Boolean(account.pending_destination_email)) {
+      const synced = await syncPendingEmailVerification(interaction.guild, member.id, member.id).catch(() => null);
+      if (synced?.ok && (synced.state === 'verified_activated' || synced.state === 'verified_changed')) {
+        account = synced.account;
+        autoVerified = true;
+      } else {
+        account = getEmailAccountByUser(interaction.guildId, member.id) ?? account;
+      }
+    }
     await interaction.editReply(
-      withVisibility(buildEmailStatusPayload(account, member), MessageFlags.Ephemeral) as Parameters<typeof interaction.editReply>[0],
+      withVisibility(buildEmailStatusPayload(account, member, { autoVerified }), MessageFlags.Ephemeral) as Parameters<typeof interaction.editReply>[0],
     );
+    if (account.status === 'PENDING_VERIFICATION' || Boolean(account.pending_destination_email)) {
+      trackPendingEmailCard({ interaction, guildId: interaction.guildId, userId: member.id, mode: 'status' });
+    } else {
+      clearPendingEmailCard(interaction.guildId, member.id);
+    }
     return;
   }
 
@@ -139,6 +158,11 @@ async function handlePersonalSubcommand(interaction: ChatInputCommandInteraction
   const result = await verifyMemberEmail({ guild: interaction.guild, member });
   const payload = result.ok ? buildEmailVerifyResultPayload(result) : errorPayload(result.error);
   await interaction.editReply(withVisibility(payload, MessageFlags.Ephemeral) as Parameters<typeof interaction.editReply>[0]);
+  if (result.ok && result.state === 'pending') {
+    trackPendingEmailCard({ interaction, guildId: interaction.guildId, userId: member.id, mode: 'verify' });
+  } else if (result.ok) {
+    clearPendingEmailCard(interaction.guildId, member.id);
+  }
 }
 
 export async function execute(interaction: ChatInputCommandInteraction<'cached'>): Promise<void> {
@@ -370,6 +394,7 @@ export async function execute(interaction: ChatInputCommandInteraction<'cached'>
   }
 
   // sub === 'list'
+  await syncAllPendingEmailVerifications(interaction.guild, { actorId: 'system' }).catch(() => {});
   const statusFilter = interaction.options.getString('status') as EmailLifecycleStatus | null;
   const accounts = listEmailAccounts(interaction.guildId, statusFilter);
   const filterLabel = statusFilter ?? `All (@${emailDomain()})`;

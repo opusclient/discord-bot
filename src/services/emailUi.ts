@@ -8,9 +8,10 @@ import {
   TextInputStyle,
   escapeMarkdown,
 } from 'discord.js';
-import type { GuildMember, Interaction } from 'discord.js';
+import type { Client, GuildMember, Interaction, InteractionEditReplyOptions } from 'discord.js';
 import { COLORS } from '../constants.js';
-import { getEmailAccountByUser } from '../db.js';
+import { config } from '../config.js';
+import { getEmailAccountByUser, listPendingEmailAccounts } from '../db.js';
 import type { EmailAccountRecord, EmailLifecycleStatus } from '../db.js';
 import { buildV2Payload, errorPayload, infoPayload, quoteLine, ts, withVisibility } from '../utils/embeds.js';
 import type { V2Payload } from '../utils/embeds.js';
@@ -21,8 +22,51 @@ import {
   isCloudflareEmailReady,
   isEligibleTeamMember,
   maskEmailAddress,
+  syncAllPendingEmailVerifications,
   verifyMemberEmail,
 } from './emailService.js';
+
+type EphemeralEditableInteraction = {
+  editReply: (payload: InteractionEditReplyOptions) => Promise<unknown>;
+};
+
+type PendingCardWatcher = {
+  interaction: EphemeralEditableInteraction;
+  guildId: string;
+  userId: string;
+  mode: 'status' | 'verify';
+  expiresAt: number;
+};
+
+const POLL_INTERVAL_MS = 15_000;
+const INTERACTION_TOKEN_TTL_MS = 14 * 60 * 1000;
+const pendingCardWatchers = new Map<string, PendingCardWatcher>();
+let pollTimer: NodeJS.Timeout | null = null;
+let pollingInFlight = false;
+
+export function trackPendingEmailCard({
+  interaction,
+  guildId,
+  userId,
+  mode,
+}: {
+  interaction: EphemeralEditableInteraction;
+  guildId: string;
+  userId: string;
+  mode: 'status' | 'verify';
+}): void {
+  pendingCardWatchers.set(`${guildId}:${userId}`, {
+    interaction,
+    guildId,
+    userId,
+    mode,
+    expiresAt: Date.now() + INTERACTION_TOKEN_TTL_MS,
+  });
+}
+
+export function clearPendingEmailCard(guildId: string, userId: string): void {
+  pendingCardWatchers.delete(`${guildId}:${userId}`);
+}
 
 export const EMAIL_CLAIM_MODAL_ID = 'email:claim_modal';
 export const EMAIL_CHANGE_MODAL_ID = 'email:change_modal';
@@ -73,7 +117,11 @@ export function buildDestinationModal(mode: 'claim' | 'change', assignedEmail: s
     );
 }
 
-export function buildEmailStatusPayload(account: EmailAccountRecord, member: GuildMember): V2Payload {
+export function buildEmailStatusPayload(
+  account: EmailAccountRecord,
+  member: GuildMember,
+  { autoVerified = false }: { autoVerified?: boolean } = {},
+): V2Payload {
   const lines = [
     quoteLine('Opus Email', `\`${account.email}\``),
     quoteLine('Lifecycle', STATUS_LABELS[account.status] ?? `\`${account.status}\``),
@@ -109,7 +157,9 @@ export function buildEmailStatusPayload(account: EmailAccountRecord, member: Gui
     color: accent,
     eyebrow: 'OPUS CLIENT  ·  EMAIL MANAGEMENT',
     title: 'Personal Email Status',
-    subtitle: `Private view for <@${account.user_id}>. Keep your forwarding address confidential.`,
+    subtitle: autoVerified
+      ? `Verified automatically via Cloudflare — forwarding is now live for \`${account.email}\`.`
+      : `Private view for <@${account.user_id}>. Keep your forwarding address confidential.`,
     thumbnailUrl: member.user.displayAvatarURL({ extension: 'png', size: 128 }),
     blocks: [lines.join('\n'), timeline.join('\n')],
     footer: `Cloudflare Email Routing  ·  @${emailDomain()}`,
@@ -128,10 +178,12 @@ export function buildEmailVerifyResultPayload({
   state,
   account,
   checkedEmail,
+  autoVerified = false,
 }: {
   state: 'verified_activated' | 'verified_changed' | 'pending' | 'already_active';
   account: EmailAccountRecord;
   checkedEmail: string;
+  autoVerified?: boolean;
 }): V2Payload {
   if (state === 'pending') {
     const payload = buildV2Payload({
@@ -170,13 +222,18 @@ export function buildEmailVerifyResultPayload({
   }
 
   const isChange = state === 'verified_changed';
+  const subtitle = isChange
+    ? autoVerified
+      ? `Verified automatically via Cloudflare — forwarding for \`${account.email}\` now points to your new address.`
+      : `Forwarding for \`${account.email}\` now points to your new verified address.`
+    : autoVerified
+      ? `Verified automatically via Cloudflare — routing is now live for \`${account.email}\`.`
+      : `Cloudflare routing is now live for \`${account.email}\`.`;
   return buildV2Payload({
     color: COLORS.success,
     eyebrow: 'OPUS CLIENT  ·  EMAIL VERIFICATION',
     title: isChange ? 'Destination Updated & Active' : 'Email Routing Activated',
-    subtitle: isChange
-      ? `Forwarding for \`${account.email}\` now points to your new verified address.`
-      : `Cloudflare routing is now live for \`${account.email}\`.`,
+    subtitle,
     blocks: [
       [
         quoteLine('Opus Email', `\`${account.email}\``),
@@ -248,8 +305,8 @@ export async function handleEmailInteraction(interaction: Interaction<'cached'>)
             quoteLine(
               'Next Step',
               result.alreadyVerifiedInCloudflare
-                ? 'This destination is already verified in Cloudflare. Click **Verify Now** or run `/email verify` to activate routing.'
-                : 'Confirm the verification link Cloudflare sent to your inbox, then click **Verify Now** or run `/email verify`.',
+                ? 'This destination is already verified in Cloudflare — status will update automatically, or click **Verify Now**.'
+                : 'Confirm the verification link Cloudflare sent to your inbox. Your status will update automatically within ~15 seconds (or click **Verify Now**).',
             ),
           ].join('\n'),
         ],
@@ -257,6 +314,7 @@ export async function handleEmailInteraction(interaction: Interaction<'cached'>)
       });
       payload.components[0].addActionRowComponents(buildVerifyActionRow(member.id));
       await interaction.editReply(withVisibility(payload, MessageFlags.Ephemeral) as Parameters<typeof interaction.editReply>[0]);
+      trackPendingEmailCard({ interaction, guildId: interaction.guildId, userId: member.id, mode: 'verify' });
       return true;
     }
 
@@ -281,8 +339,8 @@ export async function handleEmailInteraction(interaction: Interaction<'cached'>)
           quoteLine(
             'Next Step',
             result.alreadyVerifiedInCloudflare
-              ? 'Click **Verify Now** or run `/email verify` to switch forwarding immediately.'
-              : 'Confirm the verification link sent to your new inbox, then click **Verify Now** or run `/email verify`.',
+              ? 'Status will update automatically, or click **Verify Now** to switch immediately.'
+              : 'Confirm the verification link sent to your new inbox. Routing updates automatically once confirmed (or click **Verify Now**).',
           ),
         ].join('\n'),
       ],
@@ -290,6 +348,7 @@ export async function handleEmailInteraction(interaction: Interaction<'cached'>)
     });
     payload.components[0].addActionRowComponents(buildVerifyActionRow(member.id));
     await interaction.editReply(withVisibility(payload, MessageFlags.Ephemeral) as Parameters<typeof interaction.editReply>[0]);
+    trackPendingEmailCard({ interaction, guildId: interaction.guildId, userId: member.id, mode: 'verify' });
     return true;
   }
 
@@ -302,14 +361,101 @@ export async function handleEmailInteraction(interaction: Interaction<'cached'>)
       return true;
     }
 
-    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    const supportsUpdate = typeof interaction.deferUpdate === 'function';
+    if (supportsUpdate) {
+      await interaction.deferUpdate();
+    } else {
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    }
     const result = await verifyMemberEmail({ guild: interaction.guild, member: interaction.member as GuildMember });
     const payload = result.ok ? buildEmailVerifyResultPayload(result) : errorPayload(result.error);
-    await interaction.editReply(withVisibility(payload, MessageFlags.Ephemeral) as Parameters<typeof interaction.editReply>[0]);
+    if (supportsUpdate) {
+      await interaction.editReply({
+        components: payload.components,
+        flags: MessageFlags.IsComponentsV2,
+        allowedMentions: payload.allowedMentions,
+      } as Parameters<typeof interaction.editReply>[0]);
+    } else {
+      await interaction.editReply(withVisibility(payload, MessageFlags.Ephemeral) as Parameters<typeof interaction.editReply>[0]);
+    }
+    if (result.ok && result.state === 'pending') {
+      trackPendingEmailCard({ interaction, guildId: interaction.guildId, userId: ownerId, mode: 'verify' });
+    } else if (result.ok) {
+      clearPendingEmailCard(interaction.guildId, ownerId);
+    }
     return true;
   }
 
   return false;
+}
+
+export async function runEmailVerificationPoll(client: Client): Promise<number> {
+  if (pollingInFlight) return 0;
+  pollingInFlight = true;
+  try {
+    const now = Date.now();
+    for (const [key, watcher] of pendingCardWatchers.entries()) {
+      if (watcher.expiresAt <= now) pendingCardWatchers.delete(key);
+    }
+
+    const guild = client.guilds.cache.get(config.guildId);
+    if (!guild || !isCloudflareEmailReady()) return 0;
+    if (!listPendingEmailAccounts(guild.id).length) return 0;
+
+    const activated = await syncAllPendingEmailVerifications(guild, { actorId: 'system' });
+    for (const item of activated) {
+      const key = `${guild.id}:${item.account.user_id}`;
+      const watcher = pendingCardWatchers.get(key);
+      pendingCardWatchers.delete(key);
+
+      const member = await guild.members.fetch(item.account.user_id).catch(() => null);
+      let updatedInPlace = false;
+
+      if (watcher && watcher.expiresAt > Date.now()) {
+        const payload =
+          watcher.mode === 'status' && member
+            ? buildEmailStatusPayload(item.account, member, { autoVerified: true })
+            : buildEmailVerifyResultPayload({ ...item, autoVerified: true });
+        await watcher.interaction
+          .editReply({
+            components: payload.components,
+            flags: MessageFlags.IsComponentsV2,
+            allowedMentions: payload.allowedMentions,
+          } as InteractionEditReplyOptions)
+          .then(() => {
+            updatedInPlace = true;
+          })
+          .catch(() => {});
+      }
+
+      if (!updatedInPlace && member) {
+        const dmPayload = buildEmailVerifyResultPayload({ ...item, autoVerified: true });
+        await member.user.send(dmPayload as Parameters<typeof member.user.send>[0]).catch(() => {});
+      }
+    }
+
+    return activated.length;
+  } finally {
+    pollingInFlight = false;
+  }
+}
+
+export function startEmailVerificationPoller(client: Client, intervalMs: number = POLL_INTERVAL_MS): void {
+  if (pollTimer) return;
+  pollTimer = setInterval(() => {
+    void runEmailVerificationPoll(client).catch((error) => {
+      console.warn('[email] Verification poller tick failed:', error instanceof Error ? error.message : String(error));
+    });
+  }, intervalMs);
+  pollTimer.unref?.();
+}
+
+export function stopEmailVerificationPoller(): void {
+  if (pollTimer) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+  pendingCardWatchers.clear();
 }
 
 export function validateModalPreconditions(
