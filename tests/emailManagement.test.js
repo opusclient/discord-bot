@@ -678,23 +678,43 @@ test('bidirectional Cloudflare sync mirrors pre-existing rules, adopts existing 
     matchers: [{ type: 'literal', field: 'to', value: 'recovered@opusclient.com' }],
     actions: [{ type: 'forward', value: ['recovered@gmail.com'] }],
   });
+  // Unrelated domain rules and unrelated account destination MUST be ignored during @opusclient.com sync
+  mockCf.destinations.set('dest_other_domain', { id: 'dest_other_domain', email: 'otherdomain@gmail.com', verified: '2026-12-05T10:00:00Z' });
+  mockCf.rules.set('ext_other_domain', {
+    id: 'ext_other_domain',
+    name: '',
+    enabled: true,
+    matchers: [{ type: 'literal', field: 'to', value: 'hello@otherdomain.org' }],
+    actions: [{ type: 'forward', value: ['otherdomain@gmail.com'] }],
+  });
+  mockCf.rules.set('opus_other_domain', {
+    id: 'opus_other_domain',
+    name: `Opus System: fake@otherdomain.org (${staffUserId})`,
+    enabled: true,
+    matchers: [{ type: 'literal', field: 'to', value: 'fake@otherdomain.org' }],
+    actions: [{ type: 'forward', value: ['otherdomain@gmail.com'] }],
+  });
 
-  // 1. /email sync recovers Opus-named rule into SQLite & mirrors external rules
+  // 1. /email sync recovers @opusclient.com Opus-named rule into SQLite & ignores otherdomain.org
   const syncRes = await h.runSlash({ actorId: ownerId, sub: 'sync' });
   const syncJson = JSON.stringify(syncRes.reply.components[0].toJSON());
   assert.match(syncJson, /Cloudflare Email Records Synchronized/);
+  assert.match(syncJson, /\*\*3\*\* literal rule\(s\) scanned/);
+  assert.match(syncJson, /\*\*2\/2\*\* verified/);
+  assert.equal(getEmailAccountByUser(guildId, staffUserId), null);
   const recoveredAcc = getEmailAccountByUser(guildId, devUserId);
   assert.ok(recoveredAcc);
   assert.equal(recoveredAcc.email, 'recovered@opusclient.com');
   assert.equal(recoveredAcc.status, 'ACTIVE');
   assert.equal(recoveredAcc.cf_rule_id, 'cf_opus_rec');
 
-  // 2. /email list displays BOTH Opus-managed accounts AND pre-existing unlinked Cloudflare rules with masked destinations
+  // 2. /email list displays ONLY @opusclient.com records (both managed and unlinked), never otherdomain.org
   const listAll = await h.runSlash({ actorId: ownerId, sub: 'list' });
   const listAllJson = JSON.stringify(listAll.reply.components[0].toJSON());
   assert.match(listAllJson, /contact@opusclient\.com/);
   assert.match(listAllJson, /founder@opusclient\.com/);
   assert.match(listAllJson, /recovered@opusclient\.com/);
+  assert.equal(listAllJson.includes('otherdomain.org'), false);
   assert.equal(listAllJson.includes('founder.box@gmail.com'), false);
 
   // 3. Adopt an existing Cloudflare rule via /email assign adopt:true

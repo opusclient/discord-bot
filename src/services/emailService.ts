@@ -73,6 +73,13 @@ export function emailDomain(): string {
   return getCloudflareEmailConfig().domain || 'opusclient.com';
 }
 
+export function isManagedDomainEmail(email: string | null | undefined, domain: string = emailDomain()): boolean {
+  if (!email) return false;
+  const normalized = email.trim().toLowerCase();
+  const at = normalized.indexOf('@');
+  return at > 0 && normalized.slice(at + 1) === domain.toLowerCase();
+}
+
 export function normalizeAliasInput(rawAlias: string): { alias: string; email: string } | { error: string } {
   const domain = emailDomain();
   const trimmed = rawAlias.trim().toLowerCase();
@@ -1331,7 +1338,8 @@ export async function syncCloudflareEmailRecords(
   const cf = getCloudflareClient();
   if (!cf.isConfigured()) return null;
 
-  let rules = await cf.listRoutingRules();
+  const domain = emailDomain();
+  let rules = (await cf.listRoutingRules()).filter((r) => isManagedDomainEmail(extractRuleSourceEmail(r), domain));
   const addresses = await cf.listDestinationAddresses();
 
   const addressByEmail = new Map(addresses.map((a) => [a.email.toLowerCase(), a]));
@@ -1343,9 +1351,9 @@ export async function syncCloudflareEmailRecords(
   }
 
   const summary: CloudflareSyncSummary = {
-    totalCloudflareRules: rules.filter((r) => Boolean(extractRuleSourceEmail(r))).length,
-    totalDestinations: addresses.length,
-    verifiedDestinations: addresses.filter((a) => Boolean(a.verified)).length,
+    totalCloudflareRules: rules.length,
+    totalDestinations: 0,
+    verifiedDestinations: 0,
     opusAccountsSynced: 0,
     recoveredFromCloudflare: 0,
     backfilledOnCloudflare: 0,
@@ -1356,11 +1364,11 @@ export async function syncCloudflareEmailRecords(
 
   let mutatedCloudflare = false;
 
-  // Phase 1: Reconstruct missing Opus-managed accounts directly from Cloudflare rules.
+  // Phase 1: Reconstruct missing Opus-managed accounts directly from @opusclient.com Cloudflare rules.
   for (const rule of rules) {
     const src = extractRuleSourceEmail(rule);
     const meta = parseOpusRuleMetadata(rule.name);
-    if (!src || !meta) continue;
+    if (!src || !meta || !isManagedDomainEmail(meta.email, domain) || src !== meta.email) continue;
     if (getEmailAccountByUser(guild.id, meta.userId) || getEmailAccountByEmail(guild.id, src)) continue;
 
     const member = await guild.members.fetch(meta.userId).catch(() => null);
@@ -1587,9 +1595,9 @@ export async function syncCloudflareEmailRecords(
     });
   }
 
-  // Phase 3: Refresh mirror of all zone literal routing rules.
+  // Phase 3: Refresh mirror of @opusclient.com routing rules and domain-scoped destination stats.
   if (mutatedCloudflare) {
-    rules = await cf.listRoutingRules();
+    rules = (await cf.listRoutingRules()).filter((r) => isManagedDomainEmail(extractRuleSourceEmail(r), domain));
   }
   const latestAccounts = listEmailAccounts(guild.id);
   const byRuleId = new Map(latestAccounts.filter((a) => a.cf_rule_id).map((a) => [a.cf_rule_id!, a]));
@@ -1599,7 +1607,7 @@ export async function syncCloudflareEmailRecords(
   const mirrorRows = rules
     .map((rule) => {
       const sourceEmail = extractRuleSourceEmail(rule);
-      if (!sourceEmail) return null;
+      if (!sourceEmail || !isManagedDomainEmail(sourceEmail, domain)) return null;
       const forward = extractRuleForwardEmail(rule);
       const linked = byRuleId.get(rule.id) ?? byEmail.get(sourceEmail) ?? null;
       const parsedMeta = parseOpusRuleMetadata(rule.name);
@@ -1622,6 +1630,18 @@ export async function syncCloudflareEmailRecords(
   replaceCloudflareRuleMirror(guild.id, mirrorRows);
   summary.totalCloudflareRules = mirrorRows.length;
   summary.unlinkedCloudflareRules = mirrorRows.filter((r) => !r.linked_user_id).length;
+
+  const domainDestinationEmails = new Set<string>();
+  for (const r of mirrorRows) {
+    if (r.destination_email) domainDestinationEmails.add(r.destination_email.toLowerCase());
+  }
+  for (const a of latestAccounts) {
+    if (a.destination_email) domainDestinationEmails.add(a.destination_email.toLowerCase());
+    if (a.pending_destination_email) domainDestinationEmails.add(a.pending_destination_email.toLowerCase());
+  }
+  const scopedAddresses = addresses.filter((a) => domainDestinationEmails.has(a.email.toLowerCase()));
+  summary.totalDestinations = scopedAddresses.length;
+  summary.verifiedDestinations = scopedAddresses.filter((a) => Boolean(a.verified)).length;
 
   return summary;
 }
