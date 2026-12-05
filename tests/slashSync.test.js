@@ -66,7 +66,7 @@ test('ticket, warning, blacklist and punishments expose the requested options', 
   assert.equal(clear.options[1].required ?? false, false);
   assert.deepEqual(clear.options[2].choices.map(x => x.value), ['warn', 'mute', 'ban', 'blacklisted']);
   const email = commands.get('email').data.toJSON();
-  assert.deepEqual(email.options.map(x => x.name), ['assign', 'revoke', 'rename', 'suspend', 'unsuspend', 'list', 'claim', 'verify', 'status', 'change']);
+  assert.deepEqual(email.options.map(x => x.name), ['assign', 'revoke', 'rename', 'suspend', 'unsuspend', 'list', 'sync', 'claim', 'verify', 'status', 'change']);
 });
 
 test('command comparison detects missing, outdated and stale registrations', () => {

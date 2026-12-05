@@ -8,9 +8,11 @@ import {
   findEmailAccountByDestination,
   getEmailAccountByEmail,
   getEmailAccountByUser,
+  listCloudflareRuleMirror,
   listEmailAccounts,
   listPendingEmailAccounts,
   recordEmailAuditLog,
+  replaceCloudflareRuleMirror,
   updateEmailAccount,
 } from '../db.js';
 import type { EmailAccountRecord, EmailAuditEventType, EmailLifecycleStatus } from '../db.js';
@@ -20,10 +22,13 @@ import { isMemberUnderAuthorityReview } from './roleIntegrity.js';
 import {
   CloudflareApiError,
   createCloudflareEmailClient,
+  extractRuleActionType,
+  extractRuleForwardEmail,
+  extractRuleSourceEmail,
   ruleMatchesSource,
   ruleTargetsDestination,
 } from './cloudflareEmail.js';
-import type { CloudflareEmailClient } from './cloudflareEmail.js';
+import type { CloudflareEmailClient, CloudflareRoutingRule } from './cloudflareEmail.js';
 
 const OPUS_RULE_PREFIX = 'Opus System:';
 const RESERVED_ALIASES = new Set([
@@ -170,6 +175,12 @@ function buildRuleName(sourceEmail: string, userId: string): string {
   return `${OPUS_RULE_PREFIX} ${sourceEmail} (${userId})`;
 }
 
+export function parseOpusRuleMetadata(ruleName: string | null | undefined): { email: string; userId: string } | null {
+  const match = /^Opus System:\s*([^\s@]+@[^\s@]+)\s+\((\d{17,20})\)$/.exec(String(ruleName || '').trim());
+  if (!match) return null;
+  return { email: match[1].toLowerCase(), userId: match[2] };
+}
+
 function isRuleOwnedByOpus(rule: { id: string; name: string }, account: EmailAccountRecord | null, userId: string): boolean {
   if (account?.cf_rule_id && rule.id === account.cf_rule_id) return true;
   return rule.name.startsWith(OPUS_RULE_PREFIX) && rule.name.includes(`(${userId})`);
@@ -276,14 +287,16 @@ async function ensureManagedRuleForAccount(
   cf: CloudflareEmailClient,
   account: EmailAccountRecord,
   sourceEmail: string,
-  destinationEmail: string,
+  destinationEmail: string | null,
   enabled: boolean,
 ): Promise<string> {
+  const useForward = Boolean(destinationEmail);
   const ruleInput = {
     name: buildRuleName(sourceEmail, account.user_id),
     sourceEmail,
     destinationEmail,
-    enabled,
+    actionType: useForward ? ('forward' as const) : ('drop' as const),
+    enabled: useForward ? enabled : false,
   };
 
   if (account.cf_rule_id && sourceEmail === account.email) {
@@ -317,13 +330,15 @@ export async function assignMemberEmail({
   targetMember,
   rawAlias,
   reason = null,
+  adopt = false,
 }: {
   guild: Guild;
   actorId: string;
   targetMember: GuildMember | null;
   rawAlias: string;
   reason?: string | null;
-}): Promise<EmailServiceOutcome<{ account: EmailAccountRecord }>> {
+  adopt?: boolean;
+}): Promise<EmailServiceOutcome<{ account: EmailAccountRecord; adopted: boolean }>> {
   if (!targetMember) {
     return { ok: false, error: 'Target member must currently be in this server.' };
   }
@@ -361,34 +376,119 @@ export async function assignMemberEmail({
     try {
       const existingRule = await cf.findRoutingRuleByEmail(parsed.email);
       if (existingRule) {
-        return {
-          ok: false,
-          error: `A Cloudflare routing rule already exists for \`${parsed.email}\`. Choose a different alias or clean up the external rule first.`,
-        };
+        const currentForward = extractRuleForwardEmail(existingRule);
+        const ownedByTarget = isRuleOwnedByOpus(existingRule, null, targetMember.id);
+        if (!adopt && !ownedByTarget) {
+          const destHint = currentForward ? ` forwarding to \`${maskEmailAddress(currentForward)}\`` : '';
+          return {
+            ok: false,
+            error: `A Cloudflare routing rule already exists for \`${parsed.email}\`${destHint}. Pass \`adopt: Yes\` in \`/email assign\` to bind that Cloudflare record to <@${targetMember.id}>.`,
+          };
+        }
+
+        if (currentForward) {
+          const conflictingOwner = findEmailAccountByDestination(guild.id, currentForward, targetMember.id);
+          if (conflictingOwner) {
+            return {
+              ok: false,
+              error: `Cloudflare rule \`${parsed.email}\` forwards to an address already held by <@${conflictingOwner.user_id}>.`,
+            };
+          }
+        }
+
+        const addr = currentForward ? await cf.findDestinationAddressByEmail(currentForward) : null;
+        const isForward = extractRuleActionType(existingRule) === 'forward' && Boolean(currentForward);
+        const updatedRule = await cf.updateRoutingRule(existingRule.id, {
+          name: buildRuleName(parsed.email, targetMember.id),
+          sourceEmail: parsed.email,
+          destinationEmail: isForward ? currentForward : null,
+          actionType: isForward ? 'forward' : 'drop',
+          enabled: isForward ? existingRule.enabled : false,
+        });
+
+        const now = Date.now();
+        const status: EmailLifecycleStatus = isForward && addr?.verified
+          ? existingRule.enabled
+            ? 'ACTIVE'
+            : 'SUSPENDED'
+          : isForward
+            ? 'PENDING_VERIFICATION'
+            : 'UNCLAIMED';
+
+        const account = createEmailAccount({
+          guildId: guild.id,
+          userId: targetMember.id,
+          alias: parsed.alias,
+          email: parsed.email,
+          assignedBy: actorId,
+          assignedAt: now,
+          destinationEmail: currentForward,
+          cfDestinationId: addr?.id ?? null,
+          cfRuleId: updatedRule.id,
+          status,
+          claimedAt: currentForward ? now : null,
+          verifiedAt: addr?.verified ? now : null,
+          activatedAt: status === 'ACTIVE' ? now : null,
+        });
+
+        await writeEmailAudit({
+          guild,
+          eventType: 'EMAIL_ASSIGNED',
+          actorId,
+          targetId: targetMember.id,
+          email: parsed.email,
+          destinationMasked: maskEmailAddress(currentForward),
+          result: 'SUCCESS',
+          detail: reason || `Adopted existing Cloudflare routing rule in ${status} state`,
+        });
+
+        if (status === 'ACTIVE') {
+          await writeEmailAudit({
+            guild,
+            eventType: 'EMAIL_ACTIVATED',
+            actorId,
+            targetId: targetMember.id,
+            email: parsed.email,
+            destinationMasked: maskEmailAddress(currentForward),
+            result: 'SUCCESS',
+            detail: 'Existing verified Cloudflare routing linked directly to member',
+          });
+        }
+
+        return { ok: true, account, adopted: true };
       }
+
+      const createdRule = await cf.createRoutingRule({
+        name: buildRuleName(parsed.email, targetMember.id),
+        sourceEmail: parsed.email,
+        actionType: 'drop',
+        enabled: false,
+      });
+
+      const account = createEmailAccount({
+        guildId: guild.id,
+        userId: targetMember.id,
+        alias: parsed.alias,
+        email: parsed.email,
+        assignedBy: actorId,
+        cfRuleId: createdRule.id,
+        status: 'UNCLAIMED',
+      });
+
+      await writeEmailAudit({
+        guild,
+        eventType: 'EMAIL_ASSIGNED',
+        actorId,
+        targetId: targetMember.id,
+        email: parsed.email,
+        result: 'SUCCESS',
+        detail: reason || 'Email provisioned in UNCLAIMED state and reserved on Cloudflare',
+      });
+
+      return { ok: true, account, adopted: false };
     } catch (error) {
-      return { ok: false, error: formatCloudflareFailure('Could not validate alias on Cloudflare', error) };
+      return { ok: false, error: formatCloudflareFailure('Could not provision email on Cloudflare', error) };
     }
-
-    const account = createEmailAccount({
-      guildId: guild.id,
-      userId: targetMember.id,
-      alias: parsed.alias,
-      email: parsed.email,
-      assignedBy: actorId,
-    });
-
-    await writeEmailAudit({
-      guild,
-      eventType: 'EMAIL_ASSIGNED',
-      actorId,
-      targetId: targetMember.id,
-      email: parsed.email,
-      result: 'SUCCESS',
-      detail: reason || 'Email address provisioned in UNCLAIMED state',
-    });
-
-    return { ok: true, account };
   });
 }
 
@@ -806,14 +906,22 @@ export async function renameMemberEmail({
       }
 
       let nextRuleId: string | null = null;
-      const shouldMaintainRule = Boolean(account.destination_email && (oldRuleId || account.verified_at));
-      if (shouldMaintainRule && account.destination_email) {
-        const rulePayload = {
-          name: buildRuleName(parsed.email, targetUserId),
-          sourceEmail: parsed.email,
-          destinationEmail: account.destination_email,
-          enabled: account.status === 'ACTIVE',
-        };
+      const hasVerifiedForward = Boolean(account.destination_email && account.verified_at);
+      if (hasVerifiedForward || oldRuleId) {
+        const rulePayload = hasVerifiedForward && account.destination_email
+          ? {
+              name: buildRuleName(parsed.email, targetUserId),
+              sourceEmail: parsed.email,
+              destinationEmail: account.destination_email,
+              actionType: 'forward' as const,
+              enabled: account.status === 'ACTIVE',
+            }
+          : {
+              name: buildRuleName(parsed.email, targetUserId),
+              sourceEmail: parsed.email,
+              actionType: 'drop' as const,
+              enabled: false,
+            };
         const rule = existingNewRule
           ? await cf.updateRoutingRule(existingNewRule.id, rulePayload)
           : await cf.createRoutingRule(rulePayload);
@@ -882,10 +990,13 @@ async function applySuspendUnlocked(
         return { ok: false, error: `Refusing to disable unmanaged Cloudflare routing rule for \`${account.email}\`.` };
       }
       if (existingRule.enabled) {
+        const currentForward = extractRuleForwardEmail(existingRule);
+        const useForward = Boolean(currentForward || account.destination_email);
         await cf.updateRoutingRule(existingRule.id, {
           name: buildRuleName(account.email, account.user_id),
           sourceEmail: account.email,
-          destinationEmail: account.destination_email,
+          destinationEmail: currentForward || account.destination_email,
+          actionType: useForward ? 'forward' : 'drop',
           enabled: false,
         });
       }
@@ -1186,10 +1297,371 @@ export async function handleMemberLeaveEmail(member: GuildMember | { guild: Guil
   });
 }
 
-export async function reconcileEmailAccounts(guild: Guild): Promise<{ checked: number; revoked: number; suspended: number; unsuspended: number }> {
-  if (guild.id !== config.guildId) return { checked: 0, revoked: 0, suspended: 0, unsuspended: 0 };
+export type CloudflareSyncSummary = {
+  totalCloudflareRules: number;
+  totalDestinations: number;
+  verifiedDestinations: number;
+  opusAccountsSynced: number;
+  recoveredFromCloudflare: number;
+  backfilledOnCloudflare: number;
+  driftUpdated: number;
+  unlinkedCloudflareRules: number;
+  autoActivated: Array<{ state: 'verified_activated' | 'verified_changed'; account: EmailAccountRecord; checkedEmail: string }>;
+};
+
+const CLOUDFLARE_DISABLED_REASON = 'Disabled directly in Cloudflare Email Routing';
+const CLOUDFLARE_DELETED_REASON = 'Routing rule deleted in Cloudflare Dashboard';
+
+export function listSyncedUnlinkedCloudflareRules(guildId: string) {
+  return listCloudflareRuleMirror(guildId, { unlinkedOnly: true });
+}
+
+/**
+ * Synchronizes local SQLite records bidirectionally with Cloudflare Email Routing:
+ * 1. Recovers any `Opus System:` rules on Cloudflare missing from SQLite.
+ * 2. Activates verified pending destinations and repairs enabled/disabled/destination drift.
+ * 3. Backfills disabled placeholder rules for UNCLAIMED/PENDING accounts lacking a Cloudflare rule.
+ * 4. Mirrors all zone literal rules (including pre-existing external rules) for visibility without altering external rules.
+ */
+export async function syncCloudflareEmailRecords(
+  guild: Guild,
+  { actorId = 'system' }: { actorId?: string } = {},
+): Promise<CloudflareSyncSummary | null> {
+  if (guild.id !== config.guildId) return null;
+  const cf = getCloudflareClient();
+  if (!cf.isConfigured()) return null;
+
+  let rules = await cf.listRoutingRules();
+  const addresses = await cf.listDestinationAddresses();
+
+  const addressByEmail = new Map(addresses.map((a) => [a.email.toLowerCase(), a]));
+  const ruleById = new Map(rules.map((r) => [r.id, r]));
+  const ruleBySource = new Map<string, CloudflareRoutingRule>();
+  for (const rule of rules) {
+    const src = extractRuleSourceEmail(rule);
+    if (src) ruleBySource.set(src, rule);
+  }
+
+  const summary: CloudflareSyncSummary = {
+    totalCloudflareRules: rules.filter((r) => Boolean(extractRuleSourceEmail(r))).length,
+    totalDestinations: addresses.length,
+    verifiedDestinations: addresses.filter((a) => Boolean(a.verified)).length,
+    opusAccountsSynced: 0,
+    recoveredFromCloudflare: 0,
+    backfilledOnCloudflare: 0,
+    driftUpdated: 0,
+    unlinkedCloudflareRules: 0,
+    autoActivated: [],
+  };
+
+  let mutatedCloudflare = false;
+
+  // Phase 1: Reconstruct missing Opus-managed accounts directly from Cloudflare rules.
+  for (const rule of rules) {
+    const src = extractRuleSourceEmail(rule);
+    const meta = parseOpusRuleMetadata(rule.name);
+    if (!src || !meta) continue;
+    if (getEmailAccountByUser(guild.id, meta.userId) || getEmailAccountByEmail(guild.id, src)) continue;
+
+    const member = await guild.members.fetch(meta.userId).catch(() => null);
+    if (!member || !isEligibleTeamMember(member, guild)) continue;
+
+    await withEmailLock(guild.id, meta.userId, async () => {
+      if (getEmailAccountByUser(guild.id, meta.userId) || getEmailAccountByEmail(guild.id, src)) return;
+      const forwardEmail = extractRuleForwardEmail(rule);
+      const isForward = extractRuleActionType(rule) === 'forward' && Boolean(forwardEmail);
+      const destAddr = forwardEmail ? addressByEmail.get(forwardEmail) ?? null : null;
+      const now = Date.now();
+      const status: EmailLifecycleStatus = isForward && destAddr?.verified
+        ? rule.enabled
+          ? 'ACTIVE'
+          : 'SUSPENDED'
+        : isForward
+          ? 'PENDING_VERIFICATION'
+          : 'UNCLAIMED';
+
+      createEmailAccount({
+        guildId: guild.id,
+        userId: meta.userId,
+        alias: src.split('@')[0],
+        email: src,
+        assignedBy: 'system',
+        assignedAt: now,
+        destinationEmail: forwardEmail,
+        cfDestinationId: destAddr?.id ?? null,
+        cfRuleId: rule.id,
+        status,
+        claimedAt: forwardEmail ? now : null,
+        verifiedAt: destAddr?.verified ? now : null,
+        activatedAt: status === 'ACTIVE' ? now : null,
+      });
+      summary.recoveredFromCloudflare++;
+    });
+  }
+
+  // Phase 2: Reconcile existing Opus accounts against Cloudflare state.
+  const currentAccounts = listEmailAccounts(guild.id);
+  for (const row of currentAccounts) {
+    await withEmailLock(guild.id, row.user_id, async () => {
+      let account = getEmailAccountByUser(guild.id, row.user_id);
+      if (!account) return;
+      summary.opusAccountsSynced++;
+
+      // Activate verified pending claims / changes if user still belongs to team.
+      if (account.status !== 'SUSPENDED' && (account.status === 'PENDING_VERIFICATION' || Boolean(account.pending_destination_email))) {
+        const member = await guild.members.fetch(account.user_id).catch(() => null);
+        if (member && isEligibleTeamMember(member, guild)) {
+          const outcome = await checkPendingAndActivateUnlocked(cf, guild, account, actorId).catch(() => null);
+          if (outcome?.ok && (outcome.state === 'verified_activated' || outcome.state === 'verified_changed')) {
+            summary.autoActivated.push({
+              state: outcome.state,
+              account: outcome.account,
+              checkedEmail: outcome.checkedEmail,
+            });
+            mutatedCloudflare = true;
+            account = outcome.account;
+            return;
+          }
+          account = getEmailAccountByUser(guild.id, row.user_id) ?? account;
+        }
+      }
+
+      const matchedBySource = ruleBySource.get(account.email.toLowerCase());
+      const cfRule =
+        (account.cf_rule_id ? ruleById.get(account.cf_rule_id) : undefined) ??
+        (matchedBySource && isRuleOwnedByOpus(matchedBySource, account, account.user_id) ? matchedBySource : undefined);
+
+      if (account.status === 'UNCLAIMED' || account.status === 'PENDING_VERIFICATION') {
+        if (!cfRule && !matchedBySource) {
+          try {
+            const created = await cf.createRoutingRule({
+              name: buildRuleName(account.email, account.user_id),
+              sourceEmail: account.email,
+              actionType: 'drop',
+              enabled: false,
+            });
+            updateEmailAccount(guild.id, account.user_id, { cf_rule_id: created.id });
+            summary.backfilledOnCloudflare++;
+            mutatedCloudflare = true;
+          } catch (error) {
+            console.warn(
+              '[email] Failed to backfill Cloudflare reservation rule:',
+              account.email,
+              error instanceof Error ? error.message : String(error),
+            );
+          }
+        } else if (cfRule && cfRule.id !== account.cf_rule_id) {
+          updateEmailAccount(guild.id, account.user_id, { cf_rule_id: cfRule.id });
+          summary.driftUpdated++;
+        }
+        return;
+      }
+
+      if (account.status === 'ACTIVE') {
+        if (!cfRule) {
+          updateEmailAccount(guild.id, account.user_id, {
+            cf_rule_id: null,
+            status: 'SUSPENDED',
+            pre_suspend_status: 'ACTIVE',
+            suspended_reason: CLOUDFLARE_DELETED_REASON,
+            suspended_by_review: 0,
+          });
+          await writeEmailAudit({
+            guild,
+            eventType: 'EMAIL_SUSPENDED',
+            actorId: 'system',
+            targetId: account.user_id,
+            email: account.email,
+            destinationMasked: maskEmailAddress(account.destination_email),
+            result: 'SUCCESS',
+            detail: CLOUDFLARE_DELETED_REASON,
+          });
+          summary.driftUpdated++;
+          return;
+        }
+
+        const patch: Parameters<typeof updateEmailAccount>[2] = {};
+        if (cfRule.id !== account.cf_rule_id) patch.cf_rule_id = cfRule.id;
+
+        if (!cfRule.enabled) {
+          patch.status = 'SUSPENDED';
+          patch.pre_suspend_status = 'ACTIVE';
+          patch.suspended_reason = CLOUDFLARE_DISABLED_REASON;
+          patch.suspended_by_review = 0;
+          updateEmailAccount(guild.id, account.user_id, patch);
+          await writeEmailAudit({
+            guild,
+            eventType: 'EMAIL_SUSPENDED',
+            actorId: 'system',
+            targetId: account.user_id,
+            email: account.email,
+            destinationMasked: maskEmailAddress(account.destination_email),
+            result: 'SUCCESS',
+            detail: CLOUDFLARE_DISABLED_REASON,
+          });
+          summary.driftUpdated++;
+          return;
+        }
+
+        const liveForward = extractRuleForwardEmail(cfRule);
+        const liveAddr = liveForward ? addressByEmail.get(liveForward) : null;
+        if (
+          liveForward &&
+          liveAddr?.verified &&
+          liveForward !== account.destination_email?.toLowerCase() &&
+          !findEmailAccountByDestination(guild.id, liveForward, account.user_id)
+        ) {
+          patch.destination_email = liveForward;
+          patch.cf_destination_id = liveAddr.id;
+          patch.verified_at = Date.now();
+          updateEmailAccount(guild.id, account.user_id, patch);
+          await writeEmailAudit({
+            guild,
+            eventType: 'EMAIL_CHANGED',
+            actorId: 'system',
+            targetId: account.user_id,
+            email: account.email,
+            destinationMasked: maskEmailAddress(liveForward),
+            result: 'SUCCESS',
+            detail: 'Forwarding destination synced from Cloudflare Dashboard',
+          });
+          summary.driftUpdated++;
+        } else if (Object.keys(patch).length) {
+          updateEmailAccount(guild.id, account.user_id, patch);
+          summary.driftUpdated++;
+        }
+        return;
+      }
+
+      // account.status === 'SUSPENDED'
+      if (cfRule) {
+        if (cfRule.id !== account.cf_rule_id) {
+          updateEmailAccount(guild.id, account.user_id, { cf_rule_id: cfRule.id });
+          summary.driftUpdated++;
+        }
+        if (cfRule.enabled && extractRuleActionType(cfRule) === 'forward') {
+          const underReview = account.suspended_by_review === 1 || isMemberUnderAuthorityReview(guild.id, account.user_id);
+          if (underReview) {
+            await cf.updateRoutingRule(cfRule.id, {
+              name: buildRuleName(account.email, account.user_id),
+              sourceEmail: account.email,
+              destinationEmail: extractRuleForwardEmail(cfRule) || account.destination_email,
+              actionType: 'forward',
+              enabled: false,
+            });
+            mutatedCloudflare = true;
+            summary.driftUpdated++;
+          } else if (
+            account.suspended_reason === CLOUDFLARE_DISABLED_REASON ||
+            account.suspended_reason === CLOUDFLARE_DELETED_REASON
+          ) {
+            const member = await guild.members.fetch(account.user_id).catch(() => null);
+            if (member && isEligibleTeamMember(member, guild)) {
+              const liveForward = extractRuleForwardEmail(cfRule);
+              const liveAddr = liveForward ? addressByEmail.get(liveForward) : null;
+              updateEmailAccount(guild.id, account.user_id, {
+                status: 'ACTIVE',
+                pre_suspend_status: null,
+                suspended_reason: null,
+                suspended_by_review: 0,
+                cf_rule_id: cfRule.id,
+                ...(liveForward && liveAddr?.verified && !findEmailAccountByDestination(guild.id, liveForward, account.user_id)
+                  ? { destination_email: liveForward, cf_destination_id: liveAddr.id }
+                  : {}),
+              });
+              await writeEmailAudit({
+                guild,
+                eventType: 'EMAIL_ACTIVATED',
+                actorId: 'system',
+                targetId: account.user_id,
+                email: account.email,
+                destinationMasked: maskEmailAddress(liveForward || account.destination_email),
+                result: 'SUCCESS',
+                detail: 'Re-enabled directly in Cloudflare Email Routing',
+              });
+              summary.driftUpdated++;
+            }
+          }
+        }
+      }
+    });
+  }
+
+  // Phase 3: Refresh mirror of all zone literal routing rules.
+  if (mutatedCloudflare) {
+    rules = await cf.listRoutingRules();
+  }
+  const latestAccounts = listEmailAccounts(guild.id);
+  const byRuleId = new Map(latestAccounts.filter((a) => a.cf_rule_id).map((a) => [a.cf_rule_id!, a]));
+  const byEmail = new Map(latestAccounts.map((a) => [a.email.toLowerCase(), a]));
+  const syncedAt = Date.now();
+
+  const mirrorRows = rules
+    .map((rule) => {
+      const sourceEmail = extractRuleSourceEmail(rule);
+      if (!sourceEmail) return null;
+      const forward = extractRuleForwardEmail(rule);
+      const linked = byRuleId.get(rule.id) ?? byEmail.get(sourceEmail) ?? null;
+      const parsedMeta = parseOpusRuleMetadata(rule.name);
+      const destAddr = forward ? addressByEmail.get(forward) : null;
+      return {
+        cf_rule_id: rule.id,
+        email: sourceEmail,
+        action_type: extractRuleActionType(rule),
+        destination_email: forward,
+        cf_destination_id: destAddr?.id ?? null,
+        enabled: rule.enabled ? 1 : 0,
+        rule_name: rule.name,
+        managed_by_opus: linked || parsedMeta ? 1 : 0,
+        linked_user_id: linked?.user_id ?? null,
+        last_synced_at: syncedAt,
+      };
+    })
+    .filter((item): item is NonNullable<typeof item> => item !== null);
+
+  replaceCloudflareRuleMirror(guild.id, mirrorRows);
+  summary.totalCloudflareRules = mirrorRows.length;
+  summary.unlinkedCloudflareRules = mirrorRows.filter((r) => !r.linked_user_id).length;
+
+  return summary;
+}
+
+export async function reconcileEmailAccounts(guild: Guild): Promise<{
+  checked: number;
+  revoked: number;
+  suspended: number;
+  unsuspended: number;
+  recoveredFromCloudflare: number;
+  backfilledOnCloudflare: number;
+  unlinkedCloudflareRules: number;
+}> {
+  if (guild.id !== config.guildId) {
+    return {
+      checked: 0,
+      revoked: 0,
+      suspended: 0,
+      unsuspended: 0,
+      recoveredFromCloudflare: 0,
+      backfilledOnCloudflare: 0,
+      unlinkedCloudflareRules: 0,
+    };
+  }
+
+  const cfSync = await syncCloudflareEmailRecords(guild, { actorId: 'system' }).catch((error) => {
+    console.warn('[email] Cloudflare sync failed during reconcile:', error instanceof Error ? error.message : String(error));
+    return null;
+  });
+
   const accounts = listEmailAccounts(guild.id);
-  const stats = { checked: accounts.length, revoked: 0, suspended: 0, unsuspended: 0 };
+  const stats = {
+    checked: accounts.length,
+    revoked: 0,
+    suspended: 0,
+    unsuspended: 0,
+    recoveredFromCloudflare: cfSync?.recoveredFromCloudflare ?? 0,
+    backfilledOnCloudflare: cfSync?.backfilledOnCloudflare ?? 0,
+    unlinkedCloudflareRules: cfSync?.unlinkedCloudflareRules ?? 0,
+  };
 
   for (const row of accounts) {
     let member: GuildMember | null = null;

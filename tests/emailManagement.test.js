@@ -84,26 +84,28 @@ function createMockCloudflare() {
         ) ?? null
       );
     },
-    createRoutingRule: async ({ name, sourceEmail, destinationEmail, enabled }) => {
+    createRoutingRule: async ({ name, sourceEmail, destinationEmail = null, actionType = 'forward', enabled }) => {
       const id = `rule_${++seq}`;
+      const isDrop = actionType === 'drop' || !destinationEmail;
       const rule = {
         id,
         name,
-        enabled,
+        enabled: isDrop ? false : enabled,
         matchers: [{ type: 'literal', field: 'to', value: sourceEmail.toLowerCase() }],
-        actions: [{ type: 'forward', value: [destinationEmail.toLowerCase()] }],
+        actions: isDrop ? [{ type: 'drop' }] : [{ type: 'forward', value: [destinationEmail.toLowerCase()] }],
       };
       rules.set(id, rule);
       return rule;
     },
-    updateRoutingRule: async (id, { name, sourceEmail, destinationEmail, enabled }) => {
+    updateRoutingRule: async (id, { name, sourceEmail, destinationEmail = null, actionType = 'forward', enabled }) => {
       if (!rules.has(id)) throw new Error('Unknown rule ' + id);
+      const isDrop = actionType === 'drop' || !destinationEmail;
       const updated = {
         id,
         name,
-        enabled,
+        enabled: isDrop ? false : enabled,
         matchers: [{ type: 'literal', field: 'to', value: sourceEmail.toLowerCase() }],
-        actions: [{ type: 'forward', value: [destinationEmail.toLowerCase()] }],
+        actions: isDrop ? [{ type: 'drop' }] : [{ type: 'forward', value: [destinationEmail.toLowerCase()] }],
       };
       rules.set(id, updated);
       return updated;
@@ -198,7 +200,7 @@ function createHarness() {
     commands: new Map([['email', { execute: executeEmailCommand }]]),
   };
 
-  async function runSlash({ actorId, sub, targetUserId = null, alias = null, reason = null, status = null, hide = null }) {
+  async function runSlash({ actorId, sub, targetUserId = null, alias = null, reason = null, status = null, adopt = null, hide = null }) {
     const actor = membersMap.get(actorId);
     const target = targetUserId ? membersMap.get(targetUserId) : null;
     const targetUser = target
@@ -239,7 +241,11 @@ function createHarness() {
           if (name === 'status') return status;
           return null;
         },
-        getBoolean: (name) => (name === 'hide' ? hide : null),
+        getBoolean: (name) => {
+          if (name === 'adopt') return adopt;
+          if (name === 'hide') return hide;
+          return null;
+        },
       },
       deferReply: async (opts = {}) => {
         deferred = true;
@@ -357,7 +363,7 @@ setCloudflareEmailClientForTests(mockCf);
 
 function clearEmailDb() {
   stopEmailVerificationPoller();
-  db.exec('DELETE FROM email_accounts; DELETE FROM email_audit_logs; DELETE FROM authority_incidents;');
+  db.exec('DELETE FROM email_accounts; DELETE FROM email_audit_logs; DELETE FROM cloudflare_email_rules; DELETE FROM authority_incidents;');
   mockCf.reset();
 }
 
@@ -434,11 +440,13 @@ test('full personal lifecycle: claim modal, pending check, verify activation, de
   assert.equal(row.status, 'PENDING_VERIFICATION');
   assert.equal(row.destination_email, 'secret.dev@gmail.com');
 
-  // /verify before confirming Cloudflare email keeps PENDING_VERIFICATION
+  // /verify before confirming Cloudflare email keeps PENDING_VERIFICATION and disabled reservation rule on Cloudflare
   const verifyPending = await h.runSlash({ actorId: devUserId, sub: 'verify' });
   assert.equal((verifyPending.deferFlags & MessageFlags.Ephemeral) !== 0, true);
   assert.match(JSON.stringify(verifyPending.reply.components[0].toJSON()), /Verification Still Pending/);
-  assert.equal(mockCf.rules.size, 0);
+  assert.equal(mockCf.rules.size, 1);
+  assert.equal(mockCf.rules.get(row.cf_rule_id).enabled, false);
+  assert.equal(mockCf.rules.get(row.cf_rule_id).actions[0].type, 'drop');
 
   // Simulate confirming Cloudflare verification email, then /verify
   mockCf.markVerified('secret.dev@gmail.com');
@@ -638,6 +646,78 @@ test('auto-sync updates /email status immediately and background poller updates 
   const btnRes = await h.clickButton({ actorId: devUserId, customId: `email:verify:${devUserId}` });
   assert.equal(btnRes.updatedInPlace, true);
   assert.match(JSON.stringify(btnRes.reply.components[0].toJSON()), /Destination Updated/);
+});
+
+test('bidirectional Cloudflare sync mirrors pre-existing rules, adopts existing rules, recovers Opus records, and syncs dashboard drift', async () => {
+  clearEmailDb();
+  const h = createHarness();
+
+  // Pre-existing rules directly on Cloudflare (never touched unless adopt:true)
+  const destId = (await mockCf.createOrGetDestinationAddress('founder.box@gmail.com')).address.id;
+  mockCf.markVerified('founder.box@gmail.com');
+  mockCf.rules.set('ext_contact', {
+    id: 'ext_contact',
+    name: '',
+    enabled: true,
+    matchers: [{ type: 'literal', field: 'to', value: 'contact@opusclient.com' }],
+    actions: [{ type: 'forward', value: ['founder.box@gmail.com'] }],
+  });
+  mockCf.rules.set('ext_founder', {
+    id: 'ext_founder',
+    name: '',
+    enabled: true,
+    matchers: [{ type: 'literal', field: 'to', value: 'founder@opusclient.com' }],
+    actions: [{ type: 'forward', value: ['founder.box@gmail.com'] }],
+  });
+  // Existing Opus-named rule on Cloudflare missing from local SQLite (recovery test)
+  mockCf.destinations.set('dest_rec', { id: 'dest_rec', email: 'recovered@gmail.com', verified: '2026-12-05T10:00:00Z' });
+  mockCf.rules.set('cf_opus_rec', {
+    id: 'cf_opus_rec',
+    name: `Opus System: recovered@opusclient.com (${devUserId})`,
+    enabled: true,
+    matchers: [{ type: 'literal', field: 'to', value: 'recovered@opusclient.com' }],
+    actions: [{ type: 'forward', value: ['recovered@gmail.com'] }],
+  });
+
+  // 1. /email sync recovers Opus-named rule into SQLite & mirrors external rules
+  const syncRes = await h.runSlash({ actorId: ownerId, sub: 'sync' });
+  const syncJson = JSON.stringify(syncRes.reply.components[0].toJSON());
+  assert.match(syncJson, /Cloudflare Email Records Synchronized/);
+  const recoveredAcc = getEmailAccountByUser(guildId, devUserId);
+  assert.ok(recoveredAcc);
+  assert.equal(recoveredAcc.email, 'recovered@opusclient.com');
+  assert.equal(recoveredAcc.status, 'ACTIVE');
+  assert.equal(recoveredAcc.cf_rule_id, 'cf_opus_rec');
+
+  // 2. /email list displays BOTH Opus-managed accounts AND pre-existing unlinked Cloudflare rules with masked destinations
+  const listAll = await h.runSlash({ actorId: ownerId, sub: 'list' });
+  const listAllJson = JSON.stringify(listAll.reply.components[0].toJSON());
+  assert.match(listAllJson, /contact@opusclient\.com/);
+  assert.match(listAllJson, /founder@opusclient\.com/);
+  assert.match(listAllJson, /recovered@opusclient\.com/);
+  assert.equal(listAllJson.includes('founder.box@gmail.com'), false);
+
+  // 3. Adopt an existing Cloudflare rule via /email assign adopt:true
+  const adoptRes = await h.runSlash({ actorId: ownerId, sub: 'assign', targetUserId: staffUserId, alias: 'founder', adopt: true });
+  assert.match(JSON.stringify(adoptRes.reply.components[0].toJSON()), /Cloudflare Rule Linked/);
+  const adoptedAcc = getEmailAccountByUser(guildId, staffUserId);
+  assert.equal(adoptedAcc.status, 'ACTIVE');
+  assert.equal(adoptedAcc.destination_email, 'founder.box@gmail.com');
+  assert.equal(adoptedAcc.cf_destination_id, destId);
+  assert.equal(mockCf.rules.get('ext_founder').name, `Opus System: founder@opusclient.com (${staffUserId})`);
+
+  // 4. Dashboard drift: disabling & re-enabling directly on Cloudflare syncs DB status cleanly
+  mockCf.rules.get('cf_opus_rec').enabled = false;
+  await h.runSlash({ actorId: ownerId, sub: 'sync' });
+  assert.equal(getEmailAccountByUser(guildId, devUserId).status, 'SUSPENDED');
+
+  mockCf.rules.get('cf_opus_rec').enabled = true;
+  await h.runSlash({ actorId: ownerId, sub: 'sync' });
+  assert.equal(getEmailAccountByUser(guildId, devUserId).status, 'ACTIVE');
+
+  // External untouched contact@ rule remains intact and enabled
+  assert.equal(mockCf.rules.get('ext_contact').name, '');
+  assert.equal(mockCf.rules.get('ext_contact').enabled, true);
 });
 
 test('maskEmailAddress formats short and long email addresses privately', () => {

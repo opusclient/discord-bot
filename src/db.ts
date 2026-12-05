@@ -136,6 +136,20 @@ export type EmailAuditRecord = {
   created_at: number;
 };
 
+export type CloudflareEmailRuleRecord = {
+  guild_id: string;
+  cf_rule_id: string;
+  email: string;
+  action_type: string;
+  destination_email: string | null;
+  cf_destination_id: string | null;
+  enabled: number;
+  rule_name: string;
+  managed_by_opus: number;
+  linked_user_id: string | null;
+  last_synced_at: number;
+};
+
 const dbFile = path.resolve(config.dbPath);
 mkdirSync(path.dirname(dbFile), { recursive: true });
 
@@ -280,6 +294,24 @@ CREATE TABLE IF NOT EXISTS email_audit_logs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_email_audit_guild ON email_audit_logs (guild_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS cloudflare_email_rules (
+  guild_id TEXT NOT NULL,
+  cf_rule_id TEXT NOT NULL,
+  email TEXT NOT NULL,
+  action_type TEXT NOT NULL,
+  destination_email TEXT,
+  cf_destination_id TEXT,
+  enabled INTEGER NOT NULL,
+  rule_name TEXT NOT NULL,
+  managed_by_opus INTEGER NOT NULL DEFAULT 0,
+  linked_user_id TEXT,
+  last_synced_at INTEGER NOT NULL,
+  PRIMARY KEY (guild_id, cf_rule_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_cf_email_rules_email ON cloudflare_email_rules (guild_id, lower(email));
+CREATE INDEX IF NOT EXISTS idx_cf_email_rules_managed ON cloudflare_email_rules (guild_id, managed_by_opus);
 `);
 
 // Legacy databases: add the number column when the table already exists without it
@@ -713,6 +745,13 @@ export function createEmailAccount({
   email,
   assignedBy,
   assignedAt = Date.now(),
+  destinationEmail = null,
+  cfDestinationId = null,
+  cfRuleId = null,
+  status = 'UNCLAIMED',
+  claimedAt = null,
+  verifiedAt = null,
+  activatedAt = null,
 }: {
   guildId: string;
   userId: string;
@@ -720,12 +759,35 @@ export function createEmailAccount({
   email: string;
   assignedBy: string;
   assignedAt?: number;
+  destinationEmail?: string | null;
+  cfDestinationId?: string | null;
+  cfRuleId?: string | null;
+  status?: EmailLifecycleStatus;
+  claimedAt?: number | null;
+  verifiedAt?: number | null;
+  activatedAt?: number | null;
 }): EmailAccountRecord {
   db.prepare(
     `INSERT INTO email_accounts (
-      guild_id, user_id, alias, email, status, assigned_by, assigned_at, updated_at
-    ) VALUES (?, ?, ?, ?, 'UNCLAIMED', ?, ?, ?)`,
-  ).run(guildId, userId, alias, email, assignedBy, assignedAt, assignedAt);
+      guild_id, user_id, alias, email, destination_email, cf_destination_id, cf_rule_id, status,
+      assigned_by, assigned_at, claimed_at, verified_at, activated_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    guildId,
+    userId,
+    alias,
+    email,
+    destinationEmail,
+    cfDestinationId,
+    cfRuleId,
+    status,
+    assignedBy,
+    assignedAt,
+    claimedAt,
+    verifiedAt,
+    activatedAt,
+    assignedAt,
+  );
   const row = getEmailAccountByUser(guildId, userId);
   if (!row) throw new Error('Created email account cannot be retrieved');
   return row;
@@ -829,4 +891,49 @@ export const listEmailAuditLogs = (guildId: string, targetId: string | null = nu
   return db
     .prepare('SELECT * FROM email_audit_logs WHERE guild_id = ? ORDER BY created_at DESC, id DESC LIMIT ?')
     .all(guildId, safeLimit) as unknown as EmailAuditRecord[];
+};
+
+export function replaceCloudflareRuleMirror(
+  guildId: string,
+  rules: Array<Omit<CloudflareEmailRuleRecord, 'guild_id'>>,
+): void {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare('DELETE FROM cloudflare_email_rules WHERE guild_id = ?').run(guildId);
+    const stmt = db.prepare(
+      `INSERT INTO cloudflare_email_rules (
+        guild_id, cf_rule_id, email, action_type, destination_email, cf_destination_id,
+        enabled, rule_name, managed_by_opus, linked_user_id, last_synced_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    for (const rule of rules) {
+      stmt.run(
+        guildId,
+        rule.cf_rule_id,
+        rule.email,
+        rule.action_type,
+        rule.destination_email ?? null,
+        rule.cf_destination_id ?? null,
+        rule.enabled ? 1 : 0,
+        rule.rule_name,
+        rule.managed_by_opus ? 1 : 0,
+        rule.linked_user_id ?? null,
+        rule.last_synced_at,
+      );
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
+export const listCloudflareRuleMirror = (
+  guildId: string,
+  { unlinkedOnly = false }: { unlinkedOnly?: boolean } = {},
+): CloudflareEmailRuleRecord[] => {
+  const sql = unlinkedOnly
+    ? 'SELECT * FROM cloudflare_email_rules WHERE guild_id = ? AND linked_user_id IS NULL ORDER BY lower(email) ASC'
+    : 'SELECT * FROM cloudflare_email_rules WHERE guild_id = ? ORDER BY lower(email) ASC';
+  return db.prepare(sql).all(guildId) as unknown as CloudflareEmailRuleRecord[];
 };

@@ -12,8 +12,9 @@ import {
   renameMemberEmail,
   revokeMemberEmail,
   suspendMemberEmail,
-  syncAllPendingEmailVerifications,
+  syncCloudflareEmailRecords,
   syncPendingEmailVerification,
+  listSyncedUnlinkedCloudflareRules,
   unsuspendMemberEmail,
   verifyMemberEmail,
 } from '../services/emailService.js';
@@ -27,15 +28,17 @@ import {
   trackPendingEmailCard,
   validateModalPreconditions,
 } from '../services/emailUi.js';
+import type { EmailDirectoryEntry } from '../services/emailUi.js';
 import { buildV2Payload, errorPayload, infoPayload, quoteLine, ts, withVisibility } from '../utils/embeds.js';
 import { paginateInteraction } from '../utils/paginate.js';
 import { visibilityFlags } from '../utils/visibility.js';
 
-const LIST_STATUS_CHOICES: Array<{ name: string; value: EmailLifecycleStatus }> = [
+const LIST_STATUS_CHOICES: Array<{ name: string; value: EmailLifecycleStatus | 'CLOUDFLARE_UNLINKED' }> = [
   { name: 'UNCLAIMED', value: 'UNCLAIMED' },
   { name: 'PENDING_VERIFICATION', value: 'PENDING_VERIFICATION' },
   { name: 'ACTIVE', value: 'ACTIVE' },
   { name: 'SUSPENDED', value: 'SUSPENDED' },
+  { name: 'CLOUDFLARE_UNLINKED', value: 'CLOUDFLARE_UNLINKED' },
 ];
 
 export const data = new SlashCommandBuilder()
@@ -47,6 +50,7 @@ export const data = new SlashCommandBuilder()
       .setDescription('Assign an @opusclient.com email address to a Staff or Development member')
       .addUserOption((o) => o.setName('user').setDescription('Staff or Development member').setRequired(true))
       .addStringOption((o) => o.setName('alias').setDescription('Email alias (before @opusclient.com)').setRequired(true).setMaxLength(64))
+      .addBooleanOption((o) => o.setName('adopt').setDescription('Bind an existing Cloudflare routing rule for this alias (default: No)'))
       .addStringOption((o) => o.setName('reason').setDescription('Optional note for the audit log').setMaxLength(300)),
   )
   .addSubcommand((s) =>
@@ -81,14 +85,15 @@ export const data = new SlashCommandBuilder()
   .addSubcommand((s) =>
     s
       .setName('list')
-      .setDescription('List provisioned team email accounts')
+      .setDescription('List provisioned team email accounts and synced Cloudflare rules')
       .addStringOption((o) =>
         o
           .setName('status')
-          .setDescription('Filter by lifecycle state')
+          .setDescription('Filter by lifecycle state or unlinked Cloudflare rules')
           .addChoices(...LIST_STATUS_CHOICES),
       ),
   )
+  .addSubcommand((s) => s.setName('sync').setDescription('Synchronize database records bidirectionally with Cloudflare Email Routing'))
   .addSubcommand((s) => s.setName('claim').setDescription('Claim your assigned @opusclient.com email with a personal inbox'))
   .addSubcommand((s) => s.setName('verify').setDescription('Check Cloudflare verification status and activate forwarding'))
   .addSubcommand((s) => s.setName('status').setDescription('View your personal @opusclient.com email status privately'))
@@ -121,6 +126,10 @@ async function handlePersonalSubcommand(interaction: ChatInputCommandInteraction
 
   if (sub === 'status') {
     let account = getEmailAccountByUser(interaction.guildId, member.id);
+    if (!account) {
+      await syncCloudflareEmailRecords(interaction.guild, { actorId: 'system' }).catch(() => null);
+      account = getEmailAccountByUser(interaction.guildId, member.id);
+    }
     if (!account) {
       await interaction.editReply(
         withVisibility(
@@ -191,6 +200,7 @@ export async function execute(interaction: ChatInputCommandInteraction<'cached'>
   if (sub === 'assign') {
     const targetUser = interaction.options.getUser('user', true);
     const alias = interaction.options.getString('alias', true);
+    const adopt = interaction.options.getBoolean('adopt') === true;
     const reason = interaction.options.getString('reason')?.trim() || null;
     const targetMember = await interaction.guild.members.fetch(targetUser.id).catch(() => null);
 
@@ -200,17 +210,24 @@ export async function execute(interaction: ChatInputCommandInteraction<'cached'>
       targetMember,
       rawAlias: alias,
       reason,
+      adopt,
     });
     if (!result.ok) {
       await interaction.editReply(withVisibility(errorPayload(result.error), extraFlags) as Parameters<typeof interaction.editReply>[0]);
       return;
     }
 
+    const lifecycleSummary = result.adopted
+      ? `\`${result.account.status}\` · Linked existing Cloudflare routing rule`
+      : '`UNCLAIMED` · Reserved on Cloudflare; member may run `/email claim`';
     const blocks = [
       [
         quoteLine('Member', `<@${result.account.user_id}> (\`${result.account.user_id}\`)`),
         quoteLine('Assigned Email', `\`${result.account.email}\``),
-        quoteLine('Lifecycle', '`UNCLAIMED` · Member may now run `/email claim`'),
+        quoteLine('Lifecycle', lifecycleSummary),
+        result.account.destination_email
+          ? quoteLine('Destination', `\`${maskEmailAddress(result.account.destination_email)}\``)
+          : null,
         reason ? quoteLine('Note', escapeMarkdown(reason)) : null,
       ]
         .filter(Boolean)
@@ -221,8 +238,10 @@ export async function execute(interaction: ChatInputCommandInteraction<'cached'>
         buildV2Payload({
           color: COLORS.success,
           eyebrow: 'OPUS CLIENT  ·  EMAIL MANAGEMENT',
-          title: 'Team Email Assigned',
-          subtitle: `Provisioned \`${result.account.email}\` for <@${result.account.user_id}>.`,
+          title: result.adopted ? 'Cloudflare Rule Linked' : 'Team Email Assigned',
+          subtitle: result.adopted
+            ? `Linked existing Cloudflare routing rule \`${result.account.email}\` to <@${result.account.user_id}>.`
+            : `Provisioned \`${result.account.email}\` on Cloudflare and Discord for <@${result.account.user_id}>.`,
           thumbnailUrl: targetUser.displayAvatarURL({ extension: 'png', size: 128 }),
           blocks,
           footer: `Assigned by ${escapeMarkdown(interaction.user.tag)}  ·  ${ts(Date.now(), 'f')}`,
@@ -393,14 +412,72 @@ export async function execute(interaction: ChatInputCommandInteraction<'cached'>
     return;
   }
 
+  if (sub === 'sync') {
+    const summary = await syncCloudflareEmailRecords(interaction.guild, { actorId: interaction.user.id }).catch((error) => {
+      return error instanceof Error ? error.message : String(error);
+    });
+    if (typeof summary === 'string') {
+      await interaction.editReply(withVisibility(errorPayload(`Cloudflare sync failed: ${summary}`), extraFlags) as Parameters<typeof interaction.editReply>[0]);
+      return;
+    }
+    if (!summary) {
+      await interaction.editReply(
+        withVisibility(errorPayload('Cloudflare Email Routing credentials are not configured on this bot.'), extraFlags) as Parameters<typeof interaction.editReply>[0],
+      );
+      return;
+    }
+
+    await interaction.editReply(
+      withVisibility(
+        buildV2Payload({
+          color: COLORS.success,
+          eyebrow: 'OPUS CLIENT  ·  CLOUDFLARE SYNC',
+          title: 'Cloudflare Email Records Synchronized',
+          subtitle: `Synchronized \`@${emailDomain()}\` records between Cloudflare Email Routing and Opus System.`,
+          blocks: [
+            [
+              quoteLine('Cloudflare Rules', `**${summary.totalCloudflareRules}** literal rule(s) scanned`),
+              quoteLine('Cloudflare Destinations', `**${summary.verifiedDestinations}/${summary.totalDestinations}** verified`),
+              quoteLine('Opus Accounts', `**${summary.opusAccountsSynced}** managed account(s) checked`),
+              quoteLine('Recovered from Cloudflare', `**${summary.recoveredFromCloudflare}**`),
+              quoteLine('Reserved on Cloudflare', `**${summary.backfilledOnCloudflare}**`),
+              quoteLine('Auto-Verified', `**${summary.autoActivated.length}**`),
+              quoteLine('Drift Repaired', `**${summary.driftUpdated}**`),
+              quoteLine('Unlinked Cloudflare Rules', `**${summary.unlinkedCloudflareRules}**`),
+            ].join('\n'),
+          ],
+          footer: `Synced by ${escapeMarkdown(interaction.user.tag)}  ·  ${ts(Date.now(), 'f')}`,
+        }),
+        extraFlags,
+      ) as Parameters<typeof interaction.editReply>[0],
+    );
+    return;
+  }
+
   // sub === 'list'
-  await syncAllPendingEmailVerifications(interaction.guild, { actorId: 'system' }).catch(() => {});
-  const statusFilter = interaction.options.getString('status') as EmailLifecycleStatus | null;
-  const accounts = listEmailAccounts(interaction.guildId, statusFilter);
-  const filterLabel = statusFilter ?? `All (@${emailDomain()})`;
-  const totalPages = Math.max(1, Math.ceil(accounts.length / EMAIL_LIST_PAGE_SIZE));
+  await syncCloudflareEmailRecords(interaction.guild, { actorId: 'system' }).catch(() => null);
+  const rawFilter = interaction.options.getString('status') as EmailLifecycleStatus | 'CLOUDFLARE_UNLINKED' | null;
+  const entries: EmailDirectoryEntry[] = [];
+  if (rawFilter === 'CLOUDFLARE_UNLINKED') {
+    for (const rule of listSyncedUnlinkedCloudflareRules(interaction.guildId)) {
+      entries.push({ kind: 'cloudflare', rule });
+    }
+  } else {
+    const accounts = listEmailAccounts(interaction.guildId, rawFilter);
+    for (const account of accounts) {
+      entries.push({ kind: 'account', account });
+    }
+    if (!rawFilter) {
+      for (const rule of listSyncedUnlinkedCloudflareRules(interaction.guildId)) {
+        entries.push({ kind: 'cloudflare', rule });
+      }
+    }
+  }
+
+  const filterLabel = rawFilter ?? `All (@${emailDomain()})`;
+  const totalPages = Math.max(1, Math.ceil(entries.length / EMAIL_LIST_PAGE_SIZE));
   await paginateInteraction(interaction, {
     totalPages,
-    render: (page) => buildEmailListPagePayload(accounts, page, totalPages, filterLabel),
+    render: (page) => buildEmailListPagePayload(entries, page, totalPages, filterLabel),
   });
 }

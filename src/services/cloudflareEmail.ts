@@ -35,7 +35,8 @@ export type CloudflareRoutingRule = {
 export type CreateOrUpdateRuleInput = {
   name: string;
   sourceEmail: string;
-  destinationEmail: string;
+  destinationEmail?: string | null;
+  actionType?: 'forward' | 'drop';
   enabled: boolean;
 };
 
@@ -123,12 +124,30 @@ function normalizeRule(raw: RawCfRule): CloudflareRoutingRule {
 }
 
 function rulePayload(input: CreateOrUpdateRuleInput) {
+  const useDrop = input.actionType === 'drop' || !input.destinationEmail;
   return {
     name: input.name,
-    enabled: input.enabled,
+    enabled: useDrop ? false : input.enabled,
     matchers: [{ type: 'literal', field: 'to', value: input.sourceEmail.toLowerCase() }],
-    actions: [{ type: 'forward', value: [input.destinationEmail.toLowerCase()] }],
+    actions: useDrop
+      ? [{ type: 'drop' }]
+      : [{ type: 'forward', value: [input.destinationEmail!.toLowerCase()] }],
   };
+}
+
+export function extractRuleSourceEmail(rule: CloudflareRoutingRule): string | null {
+  const match = rule.matchers.find((m) => m.type === 'literal' && m.field === 'to' && m.value);
+  return match?.value ? String(match.value).trim().toLowerCase() : null;
+}
+
+export function extractRuleForwardEmail(rule: CloudflareRoutingRule): string | null {
+  const action = rule.actions.find((a) => a.type === 'forward' && Array.isArray(a.value) && a.value.length > 0);
+  const first = action?.value?.[0];
+  return first ? String(first).trim().toLowerCase() : null;
+}
+
+export function extractRuleActionType(rule: CloudflareRoutingRule): string {
+  return String(rule.actions[0]?.type || 'drop').toLowerCase();
 }
 
 export function ruleMatchesSource(rule: CloudflareRoutingRule, sourceEmail: string): boolean {

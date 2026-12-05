@@ -12,7 +12,7 @@ import type { Client, GuildMember, Interaction, InteractionEditReplyOptions } fr
 import { COLORS } from '../constants.js';
 import { config } from '../config.js';
 import { getEmailAccountByUser, listPendingEmailAccounts } from '../db.js';
-import type { EmailAccountRecord, EmailLifecycleStatus } from '../db.js';
+import type { CloudflareEmailRuleRecord, EmailAccountRecord, EmailLifecycleStatus } from '../db.js';
 import { buildV2Payload, errorPayload, infoPayload, quoteLine, ts, withVisibility } from '../utils/embeds.js';
 import type { V2Payload } from '../utils/embeds.js';
 import {
@@ -23,8 +23,13 @@ import {
   isEligibleTeamMember,
   maskEmailAddress,
   syncAllPendingEmailVerifications,
+  syncCloudflareEmailRecords,
   verifyMemberEmail,
 } from './emailService.js';
+
+export type EmailDirectoryEntry =
+  | { kind: 'account'; account: EmailAccountRecord }
+  | { kind: 'cloudflare'; rule: CloudflareEmailRuleRecord };
 
 type EphemeralEditableInteraction = {
   editReply: (payload: InteractionEditReplyOptions) => Promise<unknown>;
@@ -39,10 +44,12 @@ type PendingCardWatcher = {
 };
 
 const POLL_INTERVAL_MS = 15_000;
+const FULL_SYNC_INTERVAL_MS = 60_000;
 const INTERACTION_TOKEN_TTL_MS = 14 * 60 * 1000;
 const pendingCardWatchers = new Map<string, PendingCardWatcher>();
 let pollTimer: NodeJS.Timeout | null = null;
 let pollingInFlight = false;
+let lastFullSyncAt = 0;
 
 export function trackPendingEmailCard({
   interaction,
@@ -246,14 +253,29 @@ export function buildEmailVerifyResultPayload({
 }
 
 export function buildEmailListPagePayload(
-  accounts: EmailAccountRecord[],
+  entries: EmailDirectoryEntry[],
   page: number,
   totalPages: number,
   filterLabel: string,
 ): V2Payload {
-  const slice = accounts.slice(page * EMAIL_LIST_PAGE_SIZE, (page + 1) * EMAIL_LIST_PAGE_SIZE);
-  const blocks = slice.map((row, index) => {
+  const slice = entries.slice(page * EMAIL_LIST_PAGE_SIZE, (page + 1) * EMAIL_LIST_PAGE_SIZE);
+  const blocks = slice.map((entry, index) => {
     const position = page * EMAIL_LIST_PAGE_SIZE + index + 1;
+    if (entry.kind === 'cloudflare') {
+      const r = entry.rule;
+      const stateLabel = r.enabled ? 'Enabled' : 'Disabled';
+      const destText = r.destination_email
+        ? `\`${maskEmailAddress(r.destination_email)}\``
+        : `_${escapeMarkdown(r.action_type)}_`;
+      const detailLines = [
+        quoteLine('Source', 'Pre-existing Cloudflare rule (not linked to a Discord member)'),
+        quoteLine('Destination', destText),
+        quoteLine('Link', `\`/email assign user:@member alias:${r.email.split('@')[0]} adopt:Yes\``),
+      ];
+      return [`**${position}. \`${r.email}\`**  ·  \`CLOUDFLARE\` (${stateLabel})`, ...detailLines].join('\n');
+    }
+
+    const row = entry.account;
     const maskedDest = row.destination_email ? `\`${maskEmailAddress(row.destination_email)}\`` : '_Not claimed_';
     const detailLines = [
       quoteLine('Member', `<@${row.user_id}> (\`${row.user_id}\`)`),
@@ -269,13 +291,19 @@ export function buildEmailListPagePayload(
     return [`**${position}. \`${row.email}\`**  ·  \`${row.status}\``, ...detailLines].join('\n');
   });
 
+  const managedCount = entries.filter((e) => e.kind === 'account').length;
+  const externalCount = entries.length - managedCount;
+  const countSummary = externalCount
+    ? `**${managedCount}** managed · **${externalCount}** Cloudflare unlinked`
+    : `**${entries.length}** account(s)`;
+
   return buildV2Payload({
     color: COLORS.info,
     eyebrow: 'OPUS CLIENT  ·  EMAIL DIRECTORY',
-    title: 'Provisioned Team Emails',
-    subtitle: `Filter: **${filterLabel}**  ·  **${accounts.length}** account(s)${totalPages > 1 ? `  ·  Page **${page + 1}/${totalPages}**` : ''}`,
+    title: 'Team & Cloudflare Email Directory',
+    subtitle: `Filter: **${filterLabel}**  ·  ${countSummary}${totalPages > 1 ? `  ·  Page **${page + 1}/${totalPages}**` : ''}`,
     blocks: blocks.length ? blocks : [quoteLine('Result', 'No email records match this filter.')],
-    footer: `Destinations are masked for privacy  ·  @${emailDomain()}`,
+    footer: `Synced with Cloudflare · Destinations masked for privacy  ·  @${emailDomain()}`,
   });
 }
 
@@ -389,7 +417,7 @@ export async function handleEmailInteraction(interaction: Interaction<'cached'>)
   return false;
 }
 
-export async function runEmailVerificationPoll(client: Client): Promise<number> {
+export async function runEmailVerificationPoll(client: Client, { forceFullSync = false }: { forceFullSync?: boolean } = {}): Promise<number> {
   if (pollingInFlight) return 0;
   pollingInFlight = true;
   try {
@@ -400,9 +428,19 @@ export async function runEmailVerificationPoll(client: Client): Promise<number> 
 
     const guild = client.guilds.cache.get(config.guildId);
     if (!guild || !isCloudflareEmailReady()) return 0;
-    if (!listPendingEmailAccounts(guild.id).length) return 0;
+    const hasPending = listPendingEmailAccounts(guild.id).length > 0;
+    const dueFullSync = forceFullSync || now - lastFullSyncAt >= FULL_SYNC_INTERVAL_MS;
+    if (!hasPending && !dueFullSync) return 0;
 
-    const activated = await syncAllPendingEmailVerifications(guild, { actorId: 'system' });
+    let activated: Array<{ state: 'verified_activated' | 'verified_changed'; account: EmailAccountRecord; checkedEmail: string }> = [];
+    if (dueFullSync) {
+      const summary = await syncCloudflareEmailRecords(guild, { actorId: 'system' });
+      lastFullSyncAt = Date.now();
+      activated = summary?.autoActivated ?? [];
+    } else {
+      activated = await syncAllPendingEmailVerifications(guild, { actorId: 'system' });
+    }
+
     for (const item of activated) {
       const key = `${guild.id}:${item.account.user_id}`;
       const watcher = pendingCardWatchers.get(key);
@@ -456,6 +494,7 @@ export function stopEmailVerificationPoller(): void {
     pollTimer = null;
   }
   pendingCardWatchers.clear();
+  lastFullSyncAt = 0;
 }
 
 export function validateModalPreconditions(

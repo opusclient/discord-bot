@@ -71,7 +71,7 @@ const groups = {
       heading: 'EMAIL ROUTING',
       title: 'Team Email Management',
       description: 'Provision, claim, verify, and manage @opusclient.com email forwarding.',
-      commands: ['/email assign', '/email list', '/email rename', '/email suspend', '/email unsuspend', '/email revoke', '/email claim', '/email verify', '/email status', '/email change']
+      commands: ['/email assign', '/email list', '/email sync', '/email rename', '/email suspend', '/email unsuspend', '/email revoke', '/email claim', '/email verify', '/email status', '/email change']
     }
   ],
   system: [
