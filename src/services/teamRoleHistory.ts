@@ -40,7 +40,7 @@ db.exec("CREATE TABLE IF NOT EXISTS team_role_history (id INTEGER PRIMARY KEY AU
 db.exec('CREATE INDEX IF NOT EXISTS idx_team_role_history_user ON team_role_history (guild_id, user_id, created_at DESC, id DESC)');
 
 const write = db.prepare("INSERT OR IGNORE INTO team_role_history (guild_id,user_id,moderator_id,mode,branch,from_role_id,from_role_name,to_role_id,to_role_name,added_roles,removed_roles,reason,interaction_id,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
-const read = db.prepare("SELECT * FROM team_role_history WHERE guild_id = ? AND user_id = ? ORDER BY created_at DESC, id DESC LIMIT ?");
+const read = db.prepare("SELECT * FROM team_role_history WHERE guild_id = ? AND user_id = ? ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?");
 const count = db.prepare("SELECT COUNT(*) AS total FROM team_role_history WHERE guild_id = ? AND user_id = ?");
 const normalizeRole = (role: TeamRoleReference | null | undefined): TeamRoleReference | null => role ? { id: role.id, name: role.name } : null;
 
@@ -67,9 +67,10 @@ export function recordTeamRoleChange({
   ).get(guildId, userId, interactionId) as unknown as TeamRoleHistoryRow | null;
 }
 
-export function getTeamRoleHistory(guildId: string, userId: string, limit: number = 5) {
-  const size = Math.max(1, Math.min(10, Number(limit) || 5));
-  const rows = (read.all(guildId, userId, size) as unknown as TeamRoleHistoryRow[]).map(row => ({
+export function getTeamRoleHistory(guildId: string, userId: string, limit: number = 5, offset: number = 0) {
+  const size = Math.max(1, Math.min(25, Number(limit) || 5));
+  const skip = Math.max(0, Number(offset) || 0);
+  const rows = (read.all(guildId, userId, size, skip) as unknown as TeamRoleHistoryRow[]).map(row => ({
     ...row,
     addedRoles: JSON.parse(row.added_roles),
     removedRoles: JSON.parse(row.removed_roles)

@@ -9,7 +9,7 @@ As of 2026-11-22, the source tree is TypeScript-only.
 
 All obsolete JavaScript source, including the former `legacy/` folder, was deleted. The previous source revision can be recovered from Git history. It is not loaded or tested by the current release pipeline.
 
-Run `npm ci && npm run verify`. Verification enforces strict TypeScript compilation, checks generated JavaScript against the source inventory (including the 27 commands and 21 Gateway events), validates intentional-start guards, and runs the synthetic regression tests. No live Discord connection or command registration is performed.
+Run `npm ci && npm run verify`. Verification enforces strict TypeScript compilation, checks generated JavaScript against the source inventory (including the 28 commands and 21 Gateway events), validates intentional-start guards, and runs the synthetic regression tests. No live Discord connection or command registration is performed.
 
 ## Production
 

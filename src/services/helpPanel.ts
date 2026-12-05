@@ -66,6 +66,12 @@ const groups = {
       title: 'Custom Role Management',
       description: 'Create, list and delete managed color roles. Founder and Manager only.',
       commands: ['/customrole create', '/customrole delete', '/customrole list']
+    },
+    {
+      heading: 'EMAIL ROUTING',
+      title: 'Team Email Management',
+      description: 'Provision, claim, verify, and manage @opusclient.com email forwarding.',
+      commands: ['/email assign', '/email list', '/email rename', '/email suspend', '/email unsuspend', '/email revoke', '/email claim', '/email verify', '/email status', '/email change']
     }
   ],
   system: [

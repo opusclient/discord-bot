@@ -85,6 +85,57 @@ export type CreateVoiceInput = {
 
 export type TicketClaimResult = { error?: string; claimed?: boolean };
 
+export type EmailLifecycleStatus = 'UNCLAIMED' | 'PENDING_VERIFICATION' | 'ACTIVE' | 'SUSPENDED';
+
+export type EmailAuditEventType =
+  | 'EMAIL_ASSIGNED'
+  | 'EMAIL_CLAIMED'
+  | 'EMAIL_VERIFIED'
+  | 'EMAIL_ACTIVATED'
+  | 'EMAIL_CHANGED'
+  | 'EMAIL_RENAMED'
+  | 'EMAIL_SUSPENDED'
+  | 'EMAIL_REVOKED';
+
+export type EmailAccountRecord = {
+  id: number;
+  guild_id: string;
+  user_id: string;
+  alias: string;
+  email: string;
+  destination_email: string | null;
+  cf_destination_id: string | null;
+  cf_rule_id: string | null;
+  pending_destination_email: string | null;
+  pending_cf_destination_id: string | null;
+  status: EmailLifecycleStatus;
+  pre_suspend_status: EmailLifecycleStatus | null;
+  suspended_reason: string | null;
+  suspended_by_review: number;
+  assigned_by: string;
+  assigned_at: number;
+  claimed_at: number | null;
+  verified_at: number | null;
+  activated_at: number | null;
+  rename_count: number;
+  last_renamed_at: number | null;
+  updated_at: number;
+};
+
+export type EmailAuditRecord = {
+  id: number;
+  guild_id: string;
+  event_type: EmailAuditEventType;
+  actor_id: string;
+  target_id: string;
+  email: string;
+  previous_email: string | null;
+  destination_masked: string | null;
+  result: string;
+  detail: string | null;
+  created_at: number;
+};
+
 const dbFile = path.resolve(config.dbPath);
 mkdirSync(path.dirname(dbFile), { recursive: true });
 
@@ -183,6 +234,52 @@ CREATE TABLE IF NOT EXISTS voice_channels (
 
 CREATE INDEX IF NOT EXISTS idx_voice_guild   ON voice_channels (guild_id, owner_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_voice_channel ON voice_channels (channel_id);
+
+CREATE TABLE IF NOT EXISTS email_accounts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  guild_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  alias TEXT NOT NULL,
+  email TEXT NOT NULL,
+  destination_email TEXT,
+  cf_destination_id TEXT,
+  cf_rule_id TEXT,
+  pending_destination_email TEXT,
+  pending_cf_destination_id TEXT,
+  status TEXT NOT NULL,
+  pre_suspend_status TEXT,
+  suspended_reason TEXT,
+  suspended_by_review INTEGER NOT NULL DEFAULT 0,
+  assigned_by TEXT NOT NULL,
+  assigned_at INTEGER NOT NULL,
+  claimed_at INTEGER,
+  verified_at INTEGER,
+  activated_at INTEGER,
+  rename_count INTEGER NOT NULL DEFAULT 0,
+  last_renamed_at INTEGER,
+  updated_at INTEGER NOT NULL,
+  UNIQUE (guild_id, user_id),
+  UNIQUE (guild_id, email)
+);
+
+CREATE INDEX IF NOT EXISTS idx_email_accounts_status ON email_accounts (guild_id, status);
+CREATE INDEX IF NOT EXISTS idx_email_accounts_dest ON email_accounts (guild_id, destination_email);
+
+CREATE TABLE IF NOT EXISTS email_audit_logs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  guild_id TEXT NOT NULL,
+  event_type TEXT NOT NULL,
+  actor_id TEXT NOT NULL,
+  target_id TEXT NOT NULL,
+  email TEXT NOT NULL,
+  previous_email TEXT,
+  destination_masked TEXT,
+  result TEXT NOT NULL,
+  detail TEXT,
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_email_audit_guild ON email_audit_logs (guild_id, created_at DESC);
 `);
 
 // Legacy databases: add the number column when the table already exists without it
@@ -322,6 +419,62 @@ export const setActiveCasesStatus = (guildId: string, userId: string, type: stri
 
 export const hideCase = (id: number): number =>
   Number(db.prepare('UPDATE cases SET hidden = 1, updated_at = ? WHERE id = ?').run(Date.now(), id).changes);
+
+export function listVisibleCases({
+  guildId,
+  userId,
+  type = null,
+}: {
+  guildId: string;
+  userId: string;
+  type?: string | null;
+}): CaseRecord[] {
+  const where = ['guild_id = ?', 'user_id = ?', 'hidden = 0'];
+  const params: string[] = [guildId, userId];
+  if (type && type !== 'all') {
+    where.push('type = ?');
+    params.push(type);
+  }
+  return db
+    .prepare(`SELECT * FROM cases WHERE ${where.join(' AND ')} ORDER BY case_number DESC`)
+    .all(...params) as unknown as CaseRecord[];
+}
+
+export const clearCaseRecord = (id: number): number =>
+  Number(
+    db
+      .prepare(
+        "UPDATE cases SET hidden = 1, status = CASE WHEN status = 'active' THEN 'removed' ELSE status END, updated_at = ? WHERE id = ? AND hidden = 0",
+      )
+      .run(Date.now(), id).changes,
+  );
+
+export function clearUserCaseHistory(guildId: string, userId: string, type: string | null = null): number {
+  const now = Date.now();
+  const where = ['guild_id = ?', 'user_id = ?', 'hidden = 0'];
+  const params: Array<string | number> = [now, guildId, userId];
+  if (type && type !== 'all') {
+    where.push('type = ?');
+    params.push(type);
+  }
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const info = db
+      .prepare(
+        `UPDATE cases
+         SET hidden = 1,
+             status = CASE WHEN status = 'active' THEN 'removed' ELSE status END,
+             updated_at = ?
+         WHERE ${where.join(' AND ')}`,
+      )
+      .run(...params);
+    db.exec('COMMIT');
+    return Number(info.changes);
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
 
 // ---------- Do-not-type trap ----------
 
@@ -512,3 +665,161 @@ export const setVoiceOwner = (guildId: string, channelId: string, ownerId: strin
 // gate, since private rooms manage their own @everyone lock).
 export const listVoiceChannelIds = (guildId: string): string[] =>
   db.prepare('SELECT channel_id FROM voice_channels WHERE guild_id = ?').all(guildId).map((r) => String(r.channel_id));
+
+// ---------- Email management ----------
+
+export const getEmailAccountByUser = (guildId: string, userId: string): EmailAccountRecord | null =>
+  (db.prepare('SELECT * FROM email_accounts WHERE guild_id = ? AND user_id = ?').get(guildId, userId) as unknown as EmailAccountRecord | undefined) ?? null;
+
+export const getEmailAccountByEmail = (guildId: string, email: string): EmailAccountRecord | null =>
+  (db.prepare('SELECT * FROM email_accounts WHERE guild_id = ? AND lower(email) = lower(?)').get(guildId, email) as unknown as EmailAccountRecord | undefined) ?? null;
+
+export const findEmailAccountByDestination = (
+  guildId: string,
+  destinationEmail: string,
+  excludeUserId: string | null = null,
+): EmailAccountRecord | null => {
+  const sql = excludeUserId
+    ? 'SELECT * FROM email_accounts WHERE guild_id = ? AND user_id != ? AND (lower(destination_email) = lower(?) OR lower(pending_destination_email) = lower(?)) LIMIT 1'
+    : 'SELECT * FROM email_accounts WHERE guild_id = ? AND (lower(destination_email) = lower(?) OR lower(pending_destination_email) = lower(?)) LIMIT 1';
+  const params = excludeUserId
+    ? [guildId, excludeUserId, destinationEmail, destinationEmail]
+    : [guildId, destinationEmail, destinationEmail];
+  return (db.prepare(sql).get(...params) as unknown as EmailAccountRecord | undefined) ?? null;
+};
+
+export const listEmailAccounts = (guildId: string, status: EmailLifecycleStatus | null = null): EmailAccountRecord[] => {
+  if (status) {
+    return db
+      .prepare('SELECT * FROM email_accounts WHERE guild_id = ? AND status = ? ORDER BY assigned_at DESC, id DESC')
+      .all(guildId, status) as unknown as EmailAccountRecord[];
+  }
+  return db
+    .prepare('SELECT * FROM email_accounts WHERE guild_id = ? ORDER BY assigned_at DESC, id DESC')
+    .all(guildId) as unknown as EmailAccountRecord[];
+};
+
+export function createEmailAccount({
+  guildId,
+  userId,
+  alias,
+  email,
+  assignedBy,
+  assignedAt = Date.now(),
+}: {
+  guildId: string;
+  userId: string;
+  alias: string;
+  email: string;
+  assignedBy: string;
+  assignedAt?: number;
+}): EmailAccountRecord {
+  db.prepare(
+    `INSERT INTO email_accounts (
+      guild_id, user_id, alias, email, status, assigned_by, assigned_at, updated_at
+    ) VALUES (?, ?, ?, ?, 'UNCLAIMED', ?, ?, ?)`,
+  ).run(guildId, userId, alias, email, assignedBy, assignedAt, assignedAt);
+  const row = getEmailAccountByUser(guildId, userId);
+  if (!row) throw new Error('Created email account cannot be retrieved');
+  return row;
+}
+
+export type EmailAccountPatch = Partial<{
+  alias: string;
+  email: string;
+  destination_email: string | null;
+  cf_destination_id: string | null;
+  cf_rule_id: string | null;
+  pending_destination_email: string | null;
+  pending_cf_destination_id: string | null;
+  status: EmailLifecycleStatus;
+  pre_suspend_status: EmailLifecycleStatus | null;
+  suspended_reason: string | null;
+  suspended_by_review: number;
+  claimed_at: number | null;
+  verified_at: number | null;
+  activated_at: number | null;
+  rename_count: number;
+  last_renamed_at: number | null;
+}>;
+
+const EMAIL_PATCH_COLUMNS: ReadonlyArray<keyof EmailAccountPatch> = [
+  'alias',
+  'email',
+  'destination_email',
+  'cf_destination_id',
+  'cf_rule_id',
+  'pending_destination_email',
+  'pending_cf_destination_id',
+  'status',
+  'pre_suspend_status',
+  'suspended_reason',
+  'suspended_by_review',
+  'claimed_at',
+  'verified_at',
+  'activated_at',
+  'rename_count',
+  'last_renamed_at',
+];
+
+export function updateEmailAccount(guildId: string, userId: string, patch: EmailAccountPatch): EmailAccountRecord | null {
+  const sets: string[] = ['updated_at = ?'];
+  const params: Array<string | number | null> = [Date.now()];
+  for (const key of EMAIL_PATCH_COLUMNS) {
+    if (Object.hasOwn(patch, key)) {
+      sets.push(`${key} = ?`);
+      params.push(patch[key] ?? null);
+    }
+  }
+  params.push(guildId, userId);
+  db.prepare(`UPDATE email_accounts SET ${sets.join(', ')} WHERE guild_id = ? AND user_id = ?`).run(...params);
+  return getEmailAccountByUser(guildId, userId);
+}
+
+export const deleteEmailAccount = (guildId: string, userId: string): number =>
+  Number(db.prepare('DELETE FROM email_accounts WHERE guild_id = ? AND user_id = ?').run(guildId, userId).changes);
+
+export function recordEmailAuditLog({
+  guildId,
+  eventType,
+  actorId,
+  targetId,
+  email,
+  previousEmail = null,
+  destinationMasked = null,
+  result,
+  detail = null,
+  createdAt = Date.now(),
+}: {
+  guildId: string;
+  eventType: EmailAuditEventType;
+  actorId: string;
+  targetId: string;
+  email: string;
+  previousEmail?: string | null;
+  destinationMasked?: string | null;
+  result: string;
+  detail?: string | null;
+  createdAt?: number;
+}): EmailAuditRecord {
+  const info = db
+    .prepare(
+      `INSERT INTO email_audit_logs (
+        guild_id, event_type, actor_id, target_id, email, previous_email, destination_masked, result, detail, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(guildId, eventType, actorId, targetId, email, previousEmail, destinationMasked, result, detail, createdAt);
+  return db.prepare('SELECT * FROM email_audit_logs WHERE id = ?').get(Number(info.lastInsertRowid)) as unknown as EmailAuditRecord;
+}
+
+export const listEmailAuditLogs = (guildId: string, targetId: string | null = null, limit: number = 25): EmailAuditRecord[] => {
+  const safeLimit = Math.max(1, Math.min(100, Number(limit) || 25));
+  if (targetId) {
+    return db
+      .prepare('SELECT * FROM email_audit_logs WHERE guild_id = ? AND target_id = ? ORDER BY created_at DESC, id DESC LIMIT ?')
+      .all(guildId, targetId, safeLimit) as unknown as EmailAuditRecord[];
+  }
+  return db
+    .prepare('SELECT * FROM email_audit_logs WHERE guild_id = ? ORDER BY created_at DESC, id DESC LIMIT ?')
+    .all(guildId, safeLimit) as unknown as EmailAuditRecord[];
+};

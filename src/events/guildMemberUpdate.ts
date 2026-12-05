@@ -3,6 +3,7 @@ import { evaluateMemberRoleUpdate } from '../services/roleIntegrity.js';
 import { Events } from 'discord.js';
 import { syncStaffNickname } from '../services/staffNicknames.js';
 import { reconcileRoleBranches } from '../services/roleBranchService.js';
+import { syncMemberEmailOnRoleUpdate } from '../services/emailService.js';
 
 export const name = Events.GuildMemberUpdate;
 
@@ -16,6 +17,9 @@ export async function execute(previous: ClientEvents['guildMemberUpdate'][0], me
     );
     await reconcileRoleBranches(member).catch(error =>
       console.error('[role-branch] Member update failed:', member.id, (error instanceof Error ? error.message : String(error)))
+    );
+    await syncMemberEmailOnRoleUpdate(member).catch(error =>
+      console.error('[email] Member update sync failed:', member.id, (error instanceof Error ? error.message : String(error)))
     );
   }
   await syncStaffNickname(member).catch(error =>

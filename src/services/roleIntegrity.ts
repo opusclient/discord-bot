@@ -697,6 +697,13 @@ export async function reviewAuthorityInteraction(interaction: ButtonInteraction<
       buttons: action === 'keep'
     });
     await notifyFounderOfManagerDecision(interaction, incident, outcome, action);
+    if (!incident.context.kind?.startsWith('role_') && incident.target_id) {
+      const targetMember = await interaction.guild.members.fetch({ user: incident.target_id, force: true, cache: true }).catch(() => null);
+      if (targetMember) {
+        const { syncMemberEmailOnRoleUpdate } = await import('./emailService.js');
+        await syncMemberEmailOnRoleUpdate(targetMember).catch(() => {});
+      }
+    }
     await interaction.editReply('Incident #' + id + ': ' + outcome.status);
   } catch (error) {
     await interaction.editReply('OAI: ' + safe(error instanceof Error ? error.message : error, 1200));

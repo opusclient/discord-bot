@@ -7,6 +7,8 @@ import type { RoleBranches } from './roleBranchPolicy.js';
 import type { getTeamRoleHistory } from './teamRoleHistory.js';
 import type { getInviteStats } from './inviteHistory.js';
 
+export const INFO_HISTORY_PAGE_SIZE = 5;
+
 type HistoryRow = ReturnType<typeof getTeamRoleHistory>['rows'][number];
 type MemberProfileOptions = {
   guild: Guild;
@@ -14,6 +16,8 @@ type MemberProfileOptions = {
   history?: ReturnType<typeof getTeamRoleHistory>;
   invites?: ReturnType<typeof getInviteStats> | null;
   showReasons?: boolean;
+  page?: number;
+  pageSize?: number;
 };
 
 const safe = (value: unknown, limit: number = 160): string => escapeMarkdown(String(value ?? 'Unknown').slice(0, limit));
@@ -46,15 +50,23 @@ function historyEntryBlock(row: HistoryRow, showReason: boolean): string {
   return [
     `● **${label}**  ·  ${stamp}`,
     quoteLine('Change', `**${rank}**`),
-    quoteLine('By', `<@${row.moderator_id}>`),
     row.removedRoles?.length
       ? quoteLine('Removed', row.removedRoles.map((role: { name: string }) => safe(role.name, 60)).join(', ').slice(0, 260))
       : null,
     showReason && row.reason ? quoteLine('Reason', safe(row.reason, 220)) : null,
+    quoteLine('By', `<@${row.moderator_id}>`),
   ].filter(Boolean).join('\n');
 }
 
-export function buildMemberProfile({ guild, member, history = { rows: [], total: 0 }, invites = null, showReasons = false }: MemberProfileOptions): V2Payload {
+export function buildMemberProfile({
+  guild,
+  member,
+  history = { rows: [], total: 0 },
+  invites = null,
+  showReasons = false,
+  page = 0,
+  pageSize = INFO_HISTORY_PAGE_SIZE,
+}: MemberProfileOptions): V2Payload {
   const policy = getRoleBranches();
   const position = extractMemberPositions(member, policy);
   const avatar = member.displayAvatarURL?.({ size: 256 }) ??
@@ -93,8 +105,13 @@ export function buildMemberProfile({ guild, member, history = { rows: [], total:
     ].join('\n'));
   }
 
-  if (history.total) {
-    const header = `**Role History**  ·  \`${history.total}\` recorded (latest ${history.rows.length})`;
+  const totalHistory = Number(history.total ?? history.rows.length);
+  const totalPages = Math.max(1, Math.ceil(totalHistory / Math.max(1, pageSize)));
+  const currentPage = Math.max(0, Math.min(page, totalPages - 1));
+
+  if (totalHistory) {
+    const pageTag = totalPages > 1 ? `  ·  Page ${currentPage + 1}/${totalPages}` : '';
+    const header = `**Role History**  ·  \`${totalHistory}\` recorded${pageTag}`;
     const entries = history.rows.map(entry => historyEntryBlock(entry, showReasons));
     blocks.push([header, ...entries].join('\n\n'));
   } else {

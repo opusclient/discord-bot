@@ -18,9 +18,9 @@ const commands = await loadCommands(path.resolve('src/commands'), new Map());
 const definitions = [...commands.values()].map(command => command.data.toJSON());
 const toCollection = rows => new Map(rows.map(row => [row.name, { toJSON: () => row }]));
 
-test('all 27 operational slash commands have handlers and valid definitions', () => {
-  assert.equal(commands.size, 27);
-  for (const name of ['ticket', 'help', 'info', 'invites', 'claim', 'unclaim', 'punishments', 'warning', 'blacklist', 'role', 'promote', 'demote', 'install', 'setup', 'mute', 'ban', 'customrole', 'verify']) {
+test('all 28 operational slash commands have handlers and valid definitions', () => {
+  assert.equal(commands.size, 28);
+  for (const name of ['ticket', 'help', 'info', 'invites', 'claim', 'unclaim', 'punishments', 'warning', 'blacklist', 'role', 'promote', 'demote', 'install', 'setup', 'mute', 'ban', 'customrole', 'verify', 'email']) {
     assert.ok(commands.has(name));
     assert.equal(typeof commands.get(name).execute, 'function');
   }
@@ -61,9 +61,12 @@ test('ticket, warning, blacklist and punishments expose the requested options', 
   assert.ok(viewTypes.includes('warn'));
   assert.ok(viewTypes.includes('blacklisted'));
   const clear = punishments.options[1];
-  assert.deepEqual(clear.options.map(x => x.name), ['caseid', 'type', 'reason', 'hide']);
-  assert.equal(clear.options[0].required, true);
-  assert.deepEqual(clear.options[1].choices.map(x => x.value), ['warn', 'mute', 'ban', 'blacklisted']);
+  assert.deepEqual(clear.options.map(x => x.name), ['caseid', 'user', 'type', 'reason', 'hide']);
+  assert.equal(clear.options[0].required ?? false, false);
+  assert.equal(clear.options[1].required ?? false, false);
+  assert.deepEqual(clear.options[2].choices.map(x => x.value), ['warn', 'mute', 'ban', 'blacklisted']);
+  const email = commands.get('email').data.toJSON();
+  assert.deepEqual(email.options.map(x => x.name), ['assign', 'revoke', 'rename', 'suspend', 'unsuspend', 'list', 'claim', 'verify', 'status', 'change']);
 });
 
 test('command comparison detects missing, outdated and stale registrations', () => {
@@ -93,7 +96,7 @@ test('startup sync changes only out-of-date guild commands and re-verifies', asy
   const client = { guilds: { cache: new Map([[config.guildId, guild]]) }, commands };
   const first = await syncGuildSlashCommands(client);
   assert.equal(first.changed, true);
-  assert.equal(first.count, 27);
+  assert.equal(first.count, 28);
   assert.equal(changes, 1);
   const second = await syncGuildSlashCommands(client);
   assert.equal(second.changed, false);

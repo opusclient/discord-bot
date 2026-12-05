@@ -155,6 +155,60 @@ test('info returns a clear error for a user outside the guild', async () => {
   assert.match(JSON.stringify(responses.at(-1)), /not currently a member/);
 });
 
+test('info paginates role history when total entries exceed one page', async () => {
+  for (let i = 0; i < 5; i++) {
+    recordTeamRoleChange({
+      guildId: config.guildId,
+      userId,
+      moderatorId: actorId,
+      mode: i % 2 === 0 ? 'promote' : 'demote',
+      fromRole: firstRole,
+      toRole: secondRole,
+      removedRoles: [firstRole],
+      branch: 'staff',
+      interactionId: String(123456789012345700n + BigInt(i)),
+      createdAt: Date.UTC(2026, 10, 20 + i),
+    });
+  }
+  const edits = [];
+  const updates = [];
+  const handlers = new Map();
+  const interaction = {
+    guildId: config.guildId,
+    guild,
+    user: { id: actorId },
+    member: { roles: { cache: new Map() }, permissions: { has: () => false } },
+    options: {
+      getUser: name => name === 'user' ? profileMember.user : null,
+      getBoolean: () => null,
+    },
+    deferReply: async () => {},
+    editReply: async value => {
+      edits.push(value);
+      return {
+        createMessageComponentCollector: () => ({
+          on: (event, fn) => handlers.set(event, fn),
+        }),
+      };
+    },
+  };
+  await execute(interaction);
+  assert.equal(edits.length, 1);
+  const page1 = edits[0].components[0].toJSON();
+  assert.match(JSON.stringify(page1), /Page 1\/2/);
+  assert.equal(page1.components.at(-1).type, 1);
+
+  await handlers.get('collect')({
+    user: { id: actorId },
+    customId: 'pg_next',
+    update: async value => updates.push(value),
+  });
+  assert.equal(updates.length, 1);
+  const page2 = updates[0].components[0].toJSON();
+  assert.match(JSON.stringify(page2), /Page 2\/2/);
+  assert.match(JSON.stringify(page2), /1\/2|2\/2/);
+});
+
 test.after(() => {
   db.close();
   rmSync(folder, { recursive: true, force: true });

@@ -1,6 +1,6 @@
 # Commands and features
 
-Opus System registers **27 guild-scoped slash commands**. The table below groups the top-level commands by purpose. A command with subcommands appears only once in the registered top-level count.
+Opus System registers **28 guild-scoped slash commands**. The table below groups the top-level commands by purpose. A command with subcommands appears only once in the registered top-level count.
 
 ## General and community
 
@@ -48,7 +48,7 @@ For `/ticket add` and `/ticket remove`, `scope:Current ticket` is the default. `
 | `/blacklist` | Record a blacklist case (enforcement behavior is configuration-dependent) |
 | `/purge` | Remove messages with permission checks |
 | `/punishments view` | Review user punishment/case history |
-| `/punishments clear` | Clear an active case while retaining the record |
+| `/punishments clear [caseid] [user]` | Clear and hide one case by ID, or clear a user's punishment history (and lift active enforcements) |
 
 Cases, audit messages and expirations have their own destinations. Discord AutoMod rules themselves are configured in Discord, while the bot records supported AutoMod events.
 
@@ -61,6 +61,8 @@ Cases, audit messages and expirations have their own destinations. Discord AutoM
 | `/demote` | Demote within a branch or clear its roles |
 | `/addselfrole`, `/removeselfrole` | Configure the public opt-in role panel |
 | `/customrole create`, `/customrole delete`, `/customrole list` | Manage non-hoisted, non-mentionable custom color roles |
+| `/email assign`, `revoke`, `rename`, `suspend`, `unsuspend`, `list` | Provision and manage `@opusclient.com` Cloudflare routing for Staff and Dev members (Founder, Manager, Principal Engineer) |
+| `/email claim`, `verify`, `status`, `change` | Claim, verify, inspect privately, or change personal forwarding email (Staff and Dev team members) |
 
 The Staff and Development branch rules, delegated **Staff Management** / **Development Management** roles, automatic Principal Engineer permissions, Manager+ self-role exception, Discord Developer special case and Development Access restrictions are in [PERMISSIONS.md](PERMISSIONS.md).
 

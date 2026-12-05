@@ -46,6 +46,10 @@ try {
       OPUS_LINK_WEBHOOK_SECRET: '',
       OPUS_TS_CUTOVER: '',
       OPUS_SYSTEM_AUTO_INSTALL: '',
+      CLOUDFLARE_API_TOKEN: '',
+      CLOUDFLARE_ACCOUNT_ID: '',
+      CLOUDFLARE_ZONE_ID: '',
+      CLOUDFLARE_EMAIL_DOMAIN: 'opusclient.com',
     },
   });
 

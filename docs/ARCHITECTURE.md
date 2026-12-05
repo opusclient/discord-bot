@@ -24,7 +24,7 @@ Only `src/` and `web/dictate/*.ts` are maintained source. The build compiles the
 
 The production service invokes `dist/index.js`, which requires `OPUS_TS_CUTOVER=1`. It loads compiled commands and event handlers, opens the configured SQLite database, then starts authorized services. OAI monitors entrusted role state and preserves Founder/Manager decisions. Historical OAI incidents are not reconstructed during a source migration.
 
-Offline verification does not run a Discord client. `npm run verify` compiles both targets, checks strict TypeScript, validates the complete 27-command/21-event output inventory, confirms activation guards, and runs regression tests on compiled TypeScript with isolated synthetic state.
+Offline verification does not run a Discord client. `npm run verify` compiles both targets, checks strict TypeScript, validates the complete 28-command/21-event output inventory, confirms activation guards, and runs regression tests on compiled TypeScript with isolated synthetic state.
 
 ## Service boundaries
 
