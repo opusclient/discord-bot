@@ -1,19 +1,20 @@
-import type { ChatInputCommandInteraction, Client } from 'discord.js';
+import type { ChatInputCommandInteraction } from 'discord.js';
 import { visibilityFlags } from '../utils/visibility.js';
 import { config } from '../config.js';
 import { addTicketStaffRole, ticketStaffRoleIds, logTicketActivity } from '../services/tickets.js';
-import { errorEmbed, successEmbed } from '../utils/embeds.js';
+import { errorPayload, successPayload, withVisibility } from '../utils/embeds.js';
 import { ensureBotController, roleAssignabilityError } from '../utils/permissions.js';
 
 export async function execute(interaction: ChatInputCommandInteraction<'cached'>) {
-  await interaction.deferReply({ flags: visibilityFlags(interaction) });
+  const extraFlags = visibilityFlags(interaction);
+  await interaction.deferReply({ flags: extraFlags });
 
   if (!(await ensureBotController(interaction))) return;
 
   const role = interaction.options.getRole('role', true);
 
   const roleError = roleAssignabilityError(interaction.guild, role);
-  if (roleError) return interaction.editReply({ embeds: [errorEmbed(roleError)] });
+  if (roleError) return interaction.editReply(withVisibility(errorPayload(roleError), extraFlags));
 
   const result = await addTicketStaffRole(
     interaction.guild,
@@ -23,20 +24,25 @@ export async function execute(interaction: ChatInputCommandInteraction<'cached'>
     console.error('[ticket:permanent-add] Failed:', err.message);
     return { error: `Could not update the ticket staff roles: ${err.message}` };
   });
-  if (result?.error) return interaction.editReply({ embeds: [errorEmbed(result.error)] });
+  if (result?.error) return interaction.editReply(withVisibility(errorPayload(result.error), extraFlags));
 
-  if (!('stats' in result) || !result.stats) return interaction.editReply({ embeds: [errorEmbed('Ticket staff update did not return results.')] });
+  if (!('stats' in result) || !result.stats) {
+    return interaction.editReply(withVisibility(errorPayload('Ticket staff update did not return results.'), extraFlags));
+  }
   const staff = ticketStaffRoleIds();
   const lines = [
     `<@&${role.id}> can now view and manage every **open and future** ticket.`,
-    `Ticket staff roles: ${staff.map((id) => `<@&${id}>`).join(', ') || '(none)'}` +
+    `**Staff roles:** ${staff.map((id) => `<@&${id}>`).join(', ') || '(none)'}` +
       (config.modRoleId ? ` + <@&${config.modRoleId}> (mod)` : ''),
     result.stats.ok
-      ? `Access re-applied to **${result.stats.ok}** open ticket(s)${result.stats.failed ? `, **${result.stats.failed}** failed` : ''}.`
-      : 'No open tickets to update - new tickets get the allow when they are created.',
-    `Remove permanent access with \`/ticket remove role:@Role scope:All tickets\`. Temporary access uses \`scope:Current ticket\`.`,
+      ? `**Open tickets:** Re-applied to **${result.stats.ok}** ticket(s)${result.stats.failed ? `, **${result.stats.failed}** failed` : ''}`
+      : '**Open tickets:** None to update — new tickets receive access on creation.',
+    'Remove permanent access with `/ticket remove role:@Role scope:All tickets`.',
   ];
 
   await logTicketActivity(interaction.guild, null, 'Staff Access Granted', interaction.user.id, '<@&' + role.id + '>');
-  await interaction.editReply({ embeds: [successEmbed(lines.join('\n'), 'Ticket staff updated')] });
+  await interaction.editReply(withVisibility(
+    successPayload(lines.join('\n'), 'Ticket staff updated'),
+    extraFlags,
+  ) as Parameters<typeof interaction.editReply>[0]);
 }

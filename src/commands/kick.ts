@@ -1,10 +1,10 @@
 import type { ChatInputCommandInteraction, Client } from 'discord.js';
 import { visibilityFlags } from '../utils/visibility.js';
-import { MessageFlags, PermissionsBitField, SlashCommandBuilder } from 'discord.js';
+import { PermissionsBitField, SlashCommandBuilder } from 'discord.js';
 import { createCase, hideCase } from '../db.js';
 import { logCase } from '../services/log.js';
 import { sendPunishmentDm } from '../services/notify.js';
-import { buildActionEmbed, errorEmbed } from '../utils/embeds.js';
+import { buildActionPayload, errorPayload, withVisibility } from '../utils/embeds.js';
 import { canModerateMember, ensureBotPermissions, ensureModerator } from '../utils/permissions.js';
 
 export const data = new SlashCommandBuilder()
@@ -14,14 +14,15 @@ export const data = new SlashCommandBuilder()
   .addStringOption((o) => o.setName('reason').setDescription('Reason for the kick'));
 
 export async function execute(interaction: ChatInputCommandInteraction<'cached'>, client: Client) {
-  await interaction.deferReply({ flags: visibilityFlags(interaction) });
+  const extraFlags = visibilityFlags(interaction);
+  await interaction.deferReply({ flags: extraFlags });
 
   if (!(await ensureModerator(interaction, PermissionsBitField.Flags.KickMembers, 'Kick Members', { modRoleAllowed: false }))) return;
   if (!(await ensureBotPermissions(interaction, PermissionsBitField.Flags.KickMembers, 'Kick Members'))) return;
 
   const member = interaction.options.getMember('user');
   if (!member) {
-    await interaction.editReply({ embeds: [errorEmbed('That user is not in this server.')] });
+    await interaction.editReply(withVisibility(errorPayload('That user is not in this server.'), extraFlags));
     return;
   }
   if (!(await canModerateMember(interaction, member))) return;
@@ -46,19 +47,18 @@ export async function execute(interaction: ChatInputCommandInteraction<'cached'>
     );
   } catch (err) {
     hideCase(caseRow.id);
-    await interaction.editReply({ embeds: [errorEmbed(`Could not kick: ${(err instanceof Error ? err.message : String(err))}`)] });
+    await interaction.editReply(withVisibility(errorPayload(`Could not kick: ${(err instanceof Error ? err.message : String(err))}`), extraFlags));
     return;
   }
 
   await logCase(interaction.guild, caseRow, { clientId: client.user?.id ?? '' });
-  await interaction.editReply({
-    embeds: [
-      buildActionEmbed({
-        action: 'kick',
-        target: member.user,
-        reason,
-        guildName: interaction.guild.name,
-      }),
-    ],
-  });
+  await interaction.editReply(withVisibility(
+    buildActionPayload({
+      action: 'kick',
+      target: member.user,
+      reason,
+      guildName: interaction.guild.name,
+    }),
+    extraFlags,
+  ) as Parameters<typeof interaction.editReply>[0]);
 }

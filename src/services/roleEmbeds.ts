@@ -11,7 +11,8 @@ import {
 } from 'discord.js';
 import { config } from '../config.js';
 import { COLORS } from '../constants.js';
-import { baseEmbed, truncate } from '../utils/embeds.js';
+import { baseEmbed, buildV2Payload, quoteLine, truncate } from '../utils/embeds.js';
+import type { V2Payload } from '../utils/embeds.js';
 import type { Guild, GuildMember, User, EmbedBuilder } from 'discord.js';
 import type { RoleOperation } from './roleBranchPolicy.js';
 
@@ -70,11 +71,11 @@ const TITLES = {
   demote: 'Staff demotion'
 };
 
-const LABELS = {
-  add: 'ROLE ASSIGNMENT',
-  remove: 'ROLE REMOVAL',
-  promote: 'STAFF PROMOTION',
-  demote: 'STAFF DEMOTION'
+const RESULT_LABELS = {
+  add: 'Role Assignment',
+  remove: 'Role Removal',
+  promote: 'Staff Promotion',
+  demote: 'Staff Demotion'
 };
 
 const COLORS_BY_MODE = {
@@ -209,63 +210,112 @@ const remediation = (error: string | null | undefined): string | null => {
   return null;
 };
 
-function recordValue(record: RoleOperationRecord, mode: RoleOperation, audit: boolean = false): string {
-  const user = '<@' + record.id + '>';
-  const recordId = audit ? '\n-# Member ID: ' + monospace(record.id) : '';
+function recordChangeLine(record: RoleOperationRecord, mode: RoleOperation): string {
+  if (mode === 'promote' && !record.fromRole) return 'Assigned ' + roleLabel(record.toRole);
+  if (mode === 'demote' && !record.toRole) {
+    return roleLabel(record.fromRole) + '  →  ' +
+      (record.regularMember ? '**Regular Member**' : '**' + (record.family === 'staff' ? 'Staff Branch Cleared' : record.family === 'development' ? 'Development Branch Cleared' : 'Role Removed') + '**');
+  }
+  if (mode === 'promote' || mode === 'demote') {
+    return roleLabel(record.fromRole) + '  →  ' + roleLabel(record.toRole);
+  }
+  return (mode === 'add' ? 'Assigned ' : 'Removed ') + roleLabel(record.toRole);
+}
+
+function recordEntryBlock(record: RoleOperationRecord, position: number, mode: RoleOperation, audit: boolean = false): string {
+  const index = String(position).padStart(2, '0');
+  const mark = record.status === 'success' ? '✓' : '✕';
+  const displayName = safe(record.name || record.id, 100);
+  const header = `**${index}  ${mark}  ${displayName}**  ·  <@${record.id}>`;
   if (record.status !== 'success') {
     const explanation = safe(record.error || 'The requested change could not be applied.', 250);
     const nextStep = remediation(record.error);
-    return user + '\n' +
-      '**No role changes applied**\n' +
-      '> ' + explanation +
-      (nextStep ? '\n**Next step:** ' + nextStep : '') + recordId;
+    return [
+      header,
+      quoteLine('Status', 'No role changes applied'),
+      quoteLine('Error', explanation),
+      nextStep ? quoteLine('Next step', nextStep) : null,
+      audit ? quoteLine('Member ID', monospace(record.id)) : null,
+    ].filter(Boolean).join('\n');
   }
-  const change = mode === 'promote' && !record.fromRole
-    ? 'Assigned ' + roleLabel(record.toRole)
-    : mode === 'demote' && !record.toRole
-      ? roleLabel(record.fromRole) + '  →  ' + (record.regularMember ? '**Regular Member**' : '**' + (record.family === 'staff' ? 'Staff Branch Cleared' : record.family === 'development' ? 'Development Branch Cleared' : 'Role Removed') + '**')
-      : mode === 'promote' || mode === 'demote'
-        ? roleLabel(record.fromRole) + '  →  ' + roleLabel(record.toRole)
-        : (mode === 'add' ? 'Assigned ' : 'Removed ') + roleLabel(record.toRole);
   const removed = record.removedRoles ?? [];
-  const extra = removed.length ? '\n**Roles removed (' + removed.length + '):** ' + removed.map(roleName).join(', ') : '';
-  return user + '\n' + change + extra + '\n' +
-    '-# Notification: ' + (record.dmDelivered ? 'Delivered via DM' : 'DM unavailable') + recordId;
+  return [
+    header,
+    quoteLine('Change', recordChangeLine(record, mode)),
+    removed.length ? quoteLine(`Roles removed (${removed.length})`, removed.map(roleName).join(', ')) : null,
+    quoteLine('Notify', record.dmDelivered ? 'Delivered via DM' : 'DM unavailable'),
+    audit ? quoteLine('Member ID', monospace(record.id)) : null,
+  ].filter(Boolean).join('\n');
 }
 
-export function buildRoleOperationResult({ mode, guild, moderator, reason, records, page = 0, referenceId, timestamp = Date.now(), audit = false }: RoleOperationResultInput): EmbedBuilder {
+function summarizeRoleOperation({ mode, records, page = 0, audit = false }: Pick<RoleOperationResultInput, 'mode' | 'records' | 'page' | 'audit'>) {
   const success = countStatus(records, 'success');
   const failed = records.length - success;
   const dmFailed = records.filter(record => record.status === 'success' && !record.dmDelivered).length;
   const dmDelivered = success - dmFailed;
   const pages = Math.max(1, Math.ceil(records.length / ROLE_RESULTS_PER_PAGE));
-  const current = Math.max(0, Math.min(page, pages - 1));
-  const result = failed === 0 ? 'COMPLETED' : success === 0 ? 'FAILED' : 'PARTIAL SUCCESS';
-  const title = LABELS[mode] ?? 'ROLE UPDATE';
+  const current = Math.max(0, Math.min(page ?? 0, pages - 1));
+  const result = failed === 0 ? 'Completed' : success === 0 ? 'Failed' : 'Partial Success';
+  const title = RESULT_LABELS[mode] ?? 'Role Update';
   const color = failed === 0 && dmFailed === 0 ? COLORS_BY_MODE[mode] ?? COLORS.success :
     success === 0 ? COLORS.error : COLORS.mute;
+  const visible = records.slice(current * ROLE_RESULTS_PER_PAGE, (current + 1) * ROLE_RESULTS_PER_PAGE);
+  const dmSummary = dmDelivered + ' DM delivered' + (dmFailed ? ' · ' + dmFailed + ' unavailable' : '');
+  const summaryLines = [`**${success} / ${records.length}** changes applied  ·  ${dmSummary}`];
+  if (failed) summaryLines.push(`-# **${failed}** failed or skipped — no changes made to those members.`);
+  else if (dmFailed) summaryLines.push(`-# Role updates succeeded; **${dmFailed}** DM notification(s) could not be delivered.`);
+  return { success, failed, dmFailed, dmDelivered, pages, current, result, title, color, visible, summary: summaryLines.join('\n') };
+}
+
+export function buildRoleOperationResult({ mode, guild, moderator, reason, records, page = 0, referenceId, timestamp = Date.now(), audit = false }: RoleOperationResultInput): V2Payload {
+  const { pages, current, result, title, color, visible, summary } = summarizeRoleOperation({ mode, records, page, audit });
+  const icon = guild.iconURL?.({ size: 128 }) ?? null;
+  const blocks: string[] = [];
+  if (reason?.trim()) {
+    blocks.push(quoteLine('Reason', safe(reason, 350)));
+  }
+  for (const [index, record] of visible.entries()) {
+    const position = current * ROLE_RESULTS_PER_PAGE + index + 1;
+    blocks.push(recordEntryBlock(record, position, mode, audit));
+  }
+  const footer = [
+    `Requested by <@${moderator.id}>`,
+    `<t:${Math.floor(timestamp / 1000)}:f>`,
+    `Page ${current + 1}/${pages}`,
+    referenceId ? `Ref ${monospace(safe(referenceId, 64))}` : null,
+    audit ? 'Audit' : null,
+  ].filter(Boolean).join('  ·  ');
+
+  return buildV2Payload({
+    color,
+    eyebrow: 'OPUS CLIENT  ·  TEAM OPERATIONS',
+    title: `${title}  ·  ${result}`,
+    subtitle: summary,
+    thumbnailUrl: icon,
+    blocks,
+    divideBlocks: false,
+    footer,
+  });
+}
+
+export function buildRoleOperationAuditEmbed({ mode, guild, moderator, reason, records, page = 0, referenceId, timestamp = Date.now(), audit = true }: RoleOperationResultInput): EmbedBuilder {
+  const { pages, current, result, title, color, visible, summary } = summarizeRoleOperation({ mode, records, page, audit });
   const icon = guild.iconURL?.({ size: 128 });
   const embed = baseEmbed(color)
     .setAuthor({ name: 'OPUS CLIENT  /  TEAM OPERATIONS', ...(icon ? { iconURL: icon } : {}) })
     .setTitle(title + '  ·  ' + result)
     .setDescription(
-      '## ' + success + ' / ' + records.length + ' changes applied\n' +
-      (failed
-        ? '**' + failed + '** failed or skipped. No changes were made to those members.'
-        : dmFailed ? 'Role updates succeeded; **' + dmFailed + '** DM notification(s) could not be delivered.'
-          : 'All requested role changes were applied successfully.') +
-      '\n\n-# ' + dmDelivered + ' DM delivered' + (dmFailed ? ' · ' + dmFailed + ' unavailable' : '') +
-      '  ·  Requested by <@' + moderator.id + '>' +
-      (reason ? '\n**Reason:** ' + safe(reason, 350) : '')
+      summary +
+      '\n-# Requested by <@' + moderator.id + '>' +
+      (reason?.trim() ? '\n' + quoteLine('Reason', safe(reason, 350)) : '')
     )
     .setTimestamp(timestamp);
 
-  const visible = records.slice(current * ROLE_RESULTS_PER_PAGE, (current + 1) * ROLE_RESULTS_PER_PAGE);
   for (const [index, record] of visible.entries()) {
     const position = current * ROLE_RESULTS_PER_PAGE + index + 1;
     embed.addFields({
       name: String(position).padStart(2, '0') + '  ' + (record.status === 'success' ? '✓' : '✕') + '  ' + safe(record.name || record.id, 135),
-      value: recordValue(record, mode, audit),
+      value: recordEntryBlock(record, position, mode, audit).split('\n').slice(1).join('\n'),
       inline: false
     });
   }

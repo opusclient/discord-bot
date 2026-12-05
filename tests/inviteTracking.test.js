@@ -159,13 +159,15 @@ test('/invites is public by default, hides on request, and does not reveal invit
   assert.equal(data.toJSON().name, 'invites');
   await execute(mock(false));
   assert.equal(interactions[0][1].flags, 0);
-  const publicEmbed = JSON.stringify(interactions[1][1].embeds[0].toJSON());
-  assert.match(publicEmbed, /20 historical use/);
-  assert.match(publicEmbed, /Members Invited/);
-  assert.doesNotMatch(publicEmbed, /SECRET-CODE/);
+  assert.equal(interactions[1][1].flags, MessageFlags.IsComponentsV2);
+  const publicCard = JSON.stringify(interactions[1][1].components[0].toJSON());
+  assert.match(publicCard, /20 historical use/);
+  assert.match(publicCard, /Members Invited/);
+  assert.doesNotMatch(publicCard, /SECRET-CODE/);
   interactions.length = 0;
   await execute(mock(true));
   assert.equal(interactions[0][1].flags, MessageFlags.Ephemeral);
+  assert.equal(interactions[1][1].flags, MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral);
 });
 
 test.after(() => {

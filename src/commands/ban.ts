@@ -1,13 +1,13 @@
 import type { ChatInputCommandInteraction, Client } from 'discord.js';
 import { visibilityFlags } from '../utils/visibility.js';
-import { MessageFlags, PermissionsBitField, SlashCommandBuilder } from 'discord.js';
+import { PermissionsBitField, SlashCommandBuilder } from 'discord.js';
 import { MAX_BAN_MS } from '../constants.js';
-import { createCase, getActiveCases, hideCase } from '../db.js';
+import { createCase, hideCase } from '../db.js';
 import { logCase } from '../services/log.js';
 import { sendPunishmentDm } from '../services/notify.js';
 import { scheduleCase } from '../services/scheduler.js';
 import { formatDuration, parseDuration } from '../utils/duration.js';
-import { buildActionEmbed, errorEmbed } from '../utils/embeds.js';
+import { buildActionPayload, errorPayload, withVisibility } from '../utils/embeds.js';
 import { canModerateMember, ensureBotPermissions, ensureModerator } from '../utils/permissions.js';
 
 export const data = new SlashCommandBuilder()
@@ -31,14 +31,15 @@ export const data = new SlashCommandBuilder()
   );
 
 export async function execute(interaction: ChatInputCommandInteraction<'cached'>, client: Client) {
-  await interaction.deferReply({ flags: visibilityFlags(interaction) });
+  const extraFlags = visibilityFlags(interaction);
+  await interaction.deferReply({ flags: extraFlags });
 
   if (!(await ensureModerator(interaction, PermissionsBitField.Flags.BanMembers, 'Ban Members', { modRoleAllowed: false }))) return;
   if (!(await ensureBotPermissions(interaction, PermissionsBitField.Flags.BanMembers, 'Ban Members'))) return;
 
   const user = interaction.options.getUser('user', true);
   if (user.id === (client.user?.id ?? '')) {
-    await interaction.editReply({ embeds: [errorEmbed('I cannot ban myself.')] });
+    await interaction.editReply(withVisibility(errorPayload('I cannot ban myself.'), extraFlags));
     return;
   }
 
@@ -47,7 +48,7 @@ export async function execute(interaction: ChatInputCommandInteraction<'cached'>
 
   const existing = await interaction.guild.bans.fetch(user.id).catch(() => null);
   if (existing) {
-    await interaction.editReply({ embeds: [errorEmbed(`<@${user.id}> is already banned.`)] });
+    await interaction.editReply(withVisibility(errorPayload(`<@${user.id}> is already banned.`), extraFlags));
     return;
   }
 
@@ -55,11 +56,11 @@ export async function execute(interaction: ChatInputCommandInteraction<'cached'>
   try {
     durationMs = parseDuration(interaction.options.getString('duration'));
   } catch (err) {
-    await interaction.editReply({ embeds: [errorEmbed((err instanceof Error ? err.message : String(err)))] });
+    await interaction.editReply(withVisibility(errorPayload((err instanceof Error ? err.message : String(err))), extraFlags));
     return;
   }
   if (durationMs && durationMs > MAX_BAN_MS) {
-    await interaction.editReply({ embeds: [errorEmbed(`Maximum ban duration is ${formatDuration(MAX_BAN_MS)}.`)] });
+    await interaction.editReply(withVisibility(errorPayload(`Maximum ban duration is ${formatDuration(MAX_BAN_MS)}.`), extraFlags));
     return;
   }
 
@@ -83,21 +84,20 @@ export async function execute(interaction: ChatInputCommandInteraction<'cached'>
     });
   } catch (err) {
     hideCase(caseRow.id);
-    await interaction.editReply({ embeds: [errorEmbed(`Could not ban: ${(err instanceof Error ? err.message : String(err))}`)] });
+    await interaction.editReply(withVisibility(errorPayload(`Could not ban: ${(err instanceof Error ? err.message : String(err))}`), extraFlags));
     return;
   }
 
   if (durationMs) scheduleCase(caseRow.id);
   await logCase(interaction.guild, caseRow, { clientId: client.user?.id ?? '' });
-  await interaction.editReply({
-    embeds: [
-      buildActionEmbed({
-        action: 'ban',
-        target: user,
-        durationMs,
-        reason,
-        guildName: interaction.guild.name,
-      }),
-    ],
-  });
+  await interaction.editReply(withVisibility(
+    buildActionPayload({
+      action: 'ban',
+      target: user,
+      durationMs,
+      reason,
+      guildName: interaction.guild.name,
+    }),
+    extraFlags,
+  ) as Parameters<typeof interaction.editReply>[0]);
 }

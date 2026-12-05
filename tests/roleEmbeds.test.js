@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { MessageFlags } from 'discord.js';
-import { buildRoleNotification, buildRoleOperationResult, ROLE_RESULTS_PER_PAGE, ticketPanelUrl } from '../src/services/roleEmbeds.js';
+import { buildRoleNotification, buildRoleOperationAuditEmbed, buildRoleOperationResult, ROLE_RESULTS_PER_PAGE, ticketPanelUrl } from '../src/services/roleEmbeds.js';
+import { buildActionPayload, buildCasePayload, buildPunishmentsPayload, errorPayload, successPayload } from '../src/utils/embeds.js';
+import { buildSetupSummaryPayload } from '../src/services/install.js';
+import { paginateInteraction } from '../src/utils/paginate.js';
 
 const guild = {
   id: '1566400594267213887',
@@ -100,24 +103,45 @@ test('ticket link uses only a real configured channel and guild', () => {
   assert.equal(ticketPanelUrl('invalid', '1566420401578315846'), null);
 });
 
-test('requester response highlights summary, transitions and useful corrections', () => {
+const collectTextDisplays = (node, out = []) => {
+  if (!node || typeof node !== 'object') return out;
+  if (node.type === 10 && typeof node.content === 'string') out.push(node.content);
+  for (const val of Object.values(node)) {
+    if (Array.isArray(val)) val.forEach(item => collectTextDisplays(item, out));
+    else if (val && typeof val === 'object') collectTextDisplays(val, out);
+  }
+  return out;
+};
+
+test('requester response uses Components V2 with blockquote layout and useful corrections', () => {
   const records = [
     { id: member.id, name: 'Minh Anh', status: 'success', fromRole: developer, toRole: linked, dmDelivered: true },
     { id: '123456789012345676', name: 'Another user', status: 'failed', fromRole: tester, toRole: linked, dmDelivered: false, error: 'Member does not have the source role.' }
   ];
-  const embed = buildRoleOperationResult({
+  const payload = buildRoleOperationResult({
     mode: 'demote', guild, moderator, records, page: 0, reason: 'Staff review', referenceId: '123456789012345675'
+  });
+  assert.equal(payload.flags, MessageFlags.IsComponentsV2);
+  assert.equal(payload.embeds, undefined);
+  assert.equal(payload.components.length, 1);
+  const container = payload.components[0].toJSON();
+  const text = allText(container);
+  assert.match(text, /Partial Success/);
+  assert.match(text, /1 \/ 2.*changes applied/);
+  assert.match(text, /> \*\*Reason:\*\* Staff review/);
+  assert.match(text, /> \*\*Change:\*\* .*Developer.*Linked/);
+  assert.match(text, /> \*\*Notify:\*\* Delivered via DM/);
+  assert.match(text, /> \*\*Status:\*\* No role changes applied/);
+  assert.match(text, /> \*\*Next step:\*\* .*from_role/);
+  assert.match(text, /Page 1\/1.*Ref.*123456789012345675/);
+  assert.ok(collectTextDisplays(container).join('\n').length <= 4000);
+
+  const auditEmbed = buildRoleOperationAuditEmbed({
+    mode: 'demote', guild, moderator, records, page: 0, reason: 'Staff review', referenceId: '123456789012345675', audit: true
   }).toJSON();
-  assert.match(embed.title, /PARTIAL SUCCESS/);
-  assert.match(embed.description, /1 \/ 2 changes applied/);
-  assert.match(embed.description, /Staff review/);
-  assert.match(embed.fields[0].value, /Developer.*Linked/);
-  assert.match(embed.fields[0].value, /Delivered via DM/);
-  assert.match(embed.fields[1].value, /No role changes applied/);
-  assert.match(embed.fields[1].value, /Next step/);
-  assert.match(embed.fields[1].value, /from_role/);
-  assert.match(embed.footer.text, /1\/1.*Ref 123456789012345675/);
-  assert.ok(embed.fields.every(field => field.name.length <= 256 && field.value.length <= 1024));
+  assert.match(auditEmbed.title, /Partial Success/);
+  assert.match(auditEmbed.fields[0].value, /> \*\*Change:\*\* .*Developer.*Linked/);
+  assert.ok(auditEmbed.fields.every(field => field.name.length <= 256 && field.value.length <= 1024));
 });
 
 test('result messages explain additive promotions and complete staff removal', () => {
@@ -125,19 +149,19 @@ test('result messages explain additive promotions and complete staff removal', (
     { id: member.id, name: 'Minh Anh', status: 'success', fromRole: null, toRole: developer, dmDelivered: true },
     { id: tester.id, name: 'Tester', status: 'success', fromRole: tester, toRole: null, removedRoles: [tester, developer], dmDelivered: true }
   ];
-  const a = buildRoleOperationResult({
+  const a = allText(buildRoleOperationResult({
     mode: 'promote', guild, moderator, records: [records[0]]
-  }).toJSON();
-  assert.match(a.fields[0].value, /Assigned/);
+  }).components[0].toJSON());
+  assert.match(a, /> \*\*Change:\*\* Assigned/);
   records[1].regularMember = true;
-  const b = buildRoleOperationResult({
+  const b = allText(buildRoleOperationResult({
     mode: 'demote', guild, moderator, records: [records[1]]
-  }).toJSON();
-  assert.match(b.fields[0].value, /Regular Member/);
-  assert.match(b.fields[0].value, /Roles removed \(2\)/);
+  }).components[0].toJSON());
+  assert.match(b, /Regular Member/);
+  assert.match(b, /> \*\*Roles removed \(2\):\*\*/);
 });
 
-test('large batches produce valid distinct result pages', () => {
+test('large batches produce valid distinct V2 result pages within Discord limits', () => {
   const records = Array.from({ length: 50 }, (_, index) => ({
     id: String(123456789012345670n + BigInt(index)),
     name: 'Team member ' + index,
@@ -147,10 +171,99 @@ test('large batches produce valid distinct result pages', () => {
   }));
   assert.equal(ROLE_RESULTS_PER_PAGE, 5);
   for (let page = 0; page < 10; page++) {
-    const embed = buildRoleOperationResult({ mode: 'add', guild, moderator, records, page }).toJSON();
-    assert.equal(embed.fields.length, ROLE_RESULTS_PER_PAGE);
-    assert.match(embed.footer.text, new RegExp((page + 1) + '/10'));
-    assert.match(embed.fields[0].name, new RegExp('Team member ' + page * ROLE_RESULTS_PER_PAGE));
-    assert.ok(JSON.stringify(embed).length < 6000);
+    const payload = buildRoleOperationResult({ mode: 'add', guild, moderator, records, page });
+    assert.equal(payload.flags, MessageFlags.IsComponentsV2);
+    const container = payload.components[0].toJSON();
+    const text = allText(container);
+    assert.match(text, new RegExp('Page ' + (page + 1) + '/10'));
+    assert.match(text, new RegExp('Team member ' + page * ROLE_RESULTS_PER_PAGE));
+    assert.ok(collectTextDisplays(container).join('\n').length <= 4000);
   }
+});
+
+test('shared Components V2 notice, action, case and punishments builders use clean blockquote layout', () => {
+  const err = errorPayload('Missing permission');
+  assert.equal(err.flags, MessageFlags.IsComponentsV2);
+  assert.match(allText(err.components[0].toJSON()), /> Missing permission/);
+
+  const ok = successPayload('Operation complete.\n**Target:** <@123456789012345674>', 'Done');
+  assert.equal(ok.flags, MessageFlags.IsComponentsV2);
+  assert.match(allText(ok.components[0].toJSON()), /> \*\*Target:\*\*/);
+
+  const action = buildActionPayload({
+    action: 'mute',
+    target: { id: member.id, displayAvatarURL: () => 'https://cdn.discordapp.com/embed/avatars/0.png' },
+    durationMs: 60_000,
+    reason: 'Spam',
+    guildName: 'Opus Client'
+  });
+  assert.equal(action.flags, MessageFlags.IsComponentsV2);
+  const actionText = allText(action.components[0].toJSON());
+  assert.match(actionText, /> \*\*Target:\*\*/);
+  assert.match(actionText, /> \*\*Duration:\*\*/);
+  assert.match(actionText, /> \*\*Reason:\*\* Spam/);
+
+  const caseCard = buildCasePayload({
+    type: 'warn', status: 'active', moderator_id: moderator.id, case_number: 7,
+    created_at: Date.UTC(2026, 10, 20), user_id: member.id, reason: 'Off-topic'
+  });
+  assert.equal(caseCard.flags, MessageFlags.IsComponentsV2);
+  assert.match(allText(caseCard.components[0].toJSON()), /> \*\*Status:\*\* Active/);
+
+  const history = buildPunishmentsPayload({
+    user: { username: 'MinhAnh', displayAvatarURL: () => 'https://cdn.discordapp.com/embed/avatars/0.png' },
+    cases: [{
+      type: 'warn', status: 'active', moderator_id: moderator.id, case_number: 7,
+      created_at: Date.UTC(2026, 10, 20), user_id: member.id, reason: 'Off-topic'
+    }],
+    page: 0, totalPages: 1, total: 1, guildName: 'Opus Client'
+  });
+  assert.equal(history.flags, MessageFlags.IsComponentsV2);
+  assert.match(allText(history.components[0].toJSON()), /> \*\*Reason:\*\* Off-topic/);
+
+  const setup = buildSetupSummaryPayload([
+    { label: 'Verify panel', status: 'Updated', detail: 'Refreshed.' }
+  ], { title: 'Install', description: 'Panels refreshed.', report: true });
+  assert.equal(setup.flags, MessageFlags.IsComponentsV2);
+  assert.match(allText(setup.components[0].toJSON()), /> \*\*Verify panel:\*\* `Updated`/);
+});
+
+test('paginateInteraction embeds navigation buttons in Components V2 containers and strips them on timeout', async () => {
+  const edits = [];
+  const updates = [];
+  const handlers = new Map();
+  const fakeMessage = {
+    createMessageComponentCollector: () => ({
+      on: (event, fn) => handlers.set(event, fn)
+    })
+  };
+  const interaction = {
+    user: { id: moderator.id },
+    options: { getBoolean: () => true },
+    editReply: async payload => {
+      edits.push(payload);
+      return fakeMessage;
+    }
+  };
+  await paginateInteraction(interaction, {
+    totalPages: 2,
+    render: page => successPayload(`Page ${page + 1}`, 'Result')
+  });
+  assert.equal(edits.length, 1);
+  assert.equal(edits[0].flags, MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral);
+  assert.equal(edits[0].components[0].toJSON().components.at(-1).type, 1);
+
+  await handlers.get('collect')({
+    user: { id: moderator.id },
+    customId: 'pg_next',
+    update: async payload => updates.push(payload)
+  });
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].flags, MessageFlags.IsComponentsV2);
+  assert.match(allText(updates[0].components[0].toJSON()), /Page 2/);
+
+  handlers.get('end')();
+  assert.equal(edits.length, 2);
+  assert.equal(edits[1].flags, MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral);
+  assert.notEqual(edits[1].components[0].toJSON().components.at(-1).type, 1);
 });

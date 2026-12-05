@@ -8,7 +8,7 @@ import { logCase, sendBlacklistLog } from '../services/log.js';
 import { removeMute } from '../services/mutes.js';
 import { cancelCaseTimer } from '../services/scheduler.js';
 import { executeHistory, TYPE_CHOICES } from '../services/historyCommand.js';
-import { buildAuditEmbed, buildCaseEmbed, errorEmbed } from '../utils/embeds.js';
+import { buildAuditEmbed, buildCasePayload, errorPayload, withVisibility } from '../utils/embeds.js';
 import { canModerateMember, ensureBotPermissions, ensureModerator } from '../utils/permissions.js';
 
 const CLEAR_TYPES = ['warn', 'mute', 'ban', 'blacklisted'];
@@ -34,22 +34,23 @@ export async function execute(interaction: ChatInputCommandInteraction<'cached'>
     await executeHistory(interaction, client);
     return;
   }
-  await interaction.deferReply({ flags: visibilityFlags(interaction) });
+  const extraFlags = visibilityFlags(interaction);
+  await interaction.deferReply({ flags: extraFlags });
   if (!(await ensureModerator(interaction, PermissionsBitField.Flags.ManageGuild, 'Manage Server', { modRoleAllowed: false }))) return;
 
   const number = interaction.options.getInteger('caseid', true);
   const caseRow = getCaseByNumber(interaction.guildId, number);
   if (!caseRow || caseRow.hidden || !CLEAR_TYPES.includes(caseRow.type)) {
-    await interaction.editReply({ embeds: [errorEmbed('No clearable case exists with that number.')] });
+    await interaction.editReply(withVisibility(errorPayload('No clearable case exists with that number.'), extraFlags));
     return;
   }
   const expectedType = interaction.options.getString('type');
   if (expectedType && expectedType !== caseRow.type) {
-    await interaction.editReply({ embeds: [errorEmbed('Case type mismatch: this case is ' + caseRow.type + '.')] });
+    await interaction.editReply(withVisibility(errorPayload('Case type mismatch: this case is ' + caseRow.type + '.'), extraFlags));
     return;
   }
   if (caseRow.status !== 'active') {
-    await interaction.editReply({ embeds: [errorEmbed('This case is not active.')] });
+    await interaction.editReply(withVisibility(errorPayload('This case is not active.'), extraFlags));
     return;
   }
   const targetMember = await interaction.guild.members.fetch(caseRow.user_id).catch(() => null);
@@ -57,7 +58,7 @@ export async function execute(interaction: ChatInputCommandInteraction<'cached'>
   const reason = interaction.options.getString('reason') || 'Case #' + number + ' cleared by staff';
   const activeSameType = getActiveCases(interaction.guildId, caseRow.user_id, caseRow.type);
   if ((caseRow.type === 'mute' || caseRow.type === 'ban') && activeSameType.length !== 1) {
-    await interaction.editReply({ embeds: [errorEmbed('Multiple active cases of this type exist. Resolve them individually before clearing enforcement.')] });
+    await interaction.editReply(withVisibility(errorPayload('Multiple active cases of this type exist. Resolve them individually before clearing enforcement.'), extraFlags));
     return;
   }
   try {
@@ -104,10 +105,14 @@ export async function execute(interaction: ChatInputCommandInteraction<'cached'>
         await logCase(interaction.guild, note, { clientId: client.user?.id ?? '' });
       }
     }
-    await interaction.editReply({
-      embeds: [buildCaseEmbed(getCaseByNumber(interaction.guildId, number)!, { clientId: client.user?.id ?? '' })]
-    });
+    await interaction.editReply(withVisibility(
+      buildCasePayload(getCaseByNumber(interaction.guildId, number)!, { clientId: client.user?.id ?? '' }),
+      extraFlags,
+    ) as Parameters<typeof interaction.editReply>[0]);
   } catch (error) {
-    await interaction.editReply({ embeds: [errorEmbed('Could not clear Case #' + number + ': ' + (error instanceof Error ? error.message : String(error)))] });
+    await interaction.editReply(withVisibility(
+      errorPayload('Could not clear Case #' + number + ': ' + (error instanceof Error ? error.message : String(error))),
+      extraFlags,
+    ));
   }
 }

@@ -1,7 +1,8 @@
 import type { ChatInputCommandInteraction, Client } from 'discord.js';
 import { visibilityFlags } from '../utils/visibility.js';
-import { MessageFlags, PermissionsBitField, SlashCommandBuilder } from 'discord.js';
-import { buildSetupSummaryEmbed, runUninstall } from '../services/install.js';
+import { SlashCommandBuilder } from 'discord.js';
+import { buildSetupSummaryPayload, runUninstall } from '../services/install.js';
+import { withVisibility } from '../utils/embeds.js';
 import { ensureBotController } from '../utils/permissions.js';
 
 export const data = new SlashCommandBuilder()
@@ -9,18 +10,18 @@ export const data = new SlashCommandBuilder()
   .setDescription('Delete the setup messages the bot posted in channels (Warning message, muted-commands notice)');
 
 export async function execute(interaction: ChatInputCommandInteraction<'cached'>, client: Client) {
-  await interaction.deferReply({ flags: visibilityFlags(interaction) });
+  const extraFlags = visibilityFlags(interaction);
+  await interaction.deferReply({ flags: extraFlags });
 
   if (!(await ensureBotController(interaction))) return;
 
   const results = await runUninstall(client, interaction.guild);
 
-  await interaction.editReply({
-    embeds: [
-      buildSetupSummaryEmbed(results, {
-        title: 'Uninstall',
-        description: 'Setup messages were removed. Run /install to post them again.',
-      }),
-    ],
-  });
+  await interaction.editReply(withVisibility(
+    buildSetupSummaryPayload(results, {
+      title: 'Uninstall',
+      description: 'Setup messages were removed. Run `/install` to post them again.',
+    }),
+    extraFlags,
+  ) as Parameters<typeof interaction.editReply>[0]);
 }

@@ -1,22 +1,22 @@
 import type { ChatInputCommandInteraction, Client } from 'discord.js';
 import { visibilityFlags } from '../utils/visibility.js';
-import { MessageFlags } from 'discord.js';
 import { canManageTicket, closeTicket, getTicketForChannel } from '../services/tickets.js';
-import { errorEmbed, successEmbed } from '../utils/embeds.js';
+import { errorPayload, successPayload, withVisibility } from '../utils/embeds.js';
 
 export async function execute(interaction: ChatInputCommandInteraction<'cached'>, client: Client) {
+  const extraFlags = visibilityFlags(interaction);
   const ticket = getTicketForChannel(interaction.guildId, interaction.channelId);
   if (!ticket) {
-    return interaction.reply({ embeds: [errorEmbed('This channel is not an open ticket.')], flags: visibilityFlags(interaction) });
+    return interaction.reply(withVisibility(errorPayload('This channel is not an open ticket.'), extraFlags) as Parameters<typeof interaction.reply>[0]);
   }
   if (!canManageTicket(ticket, interaction.member)) {
-    return interaction.reply({
-      embeds: [errorEmbed('Only the ticket owner or staff can close this ticket.')],
-      flags: visibilityFlags(interaction),
-    });
+    return interaction.reply(withVisibility(
+      errorPayload('Only the ticket owner or staff can close this ticket.'),
+      extraFlags,
+    ) as Parameters<typeof interaction.reply>[0]);
   }
 
-  await interaction.deferReply({ flags: visibilityFlags(interaction) });
+  await interaction.deferReply({ flags: extraFlags });
   const result = await closeTicket(
     interaction.guild,
     ticket,
@@ -25,9 +25,13 @@ export async function execute(interaction: ChatInputCommandInteraction<'cached'>
     client,
   );
   if (result?.error) {
-    return interaction.editReply({ embeds: [errorEmbed(result.error)] });
+    return interaction.editReply(withVisibility(errorPayload(result.error), extraFlags));
   }
-  return interaction.editReply({
-    embeds: [successEmbed(`Ticket closed${interaction.options.getString('reason') ? ' with a note' : ''}. The channel has been deleted - the transcript went to the ticket log.`)],
-  });
+  return interaction.editReply(withVisibility(
+    successPayload(
+      `Ticket closed${interaction.options.getString('reason') ? ' with a note' : ''}. The channel has been deleted — the transcript went to the ticket log.`,
+      'Ticket closed',
+    ),
+    extraFlags,
+  ) as Parameters<typeof interaction.editReply>[0]);
 }

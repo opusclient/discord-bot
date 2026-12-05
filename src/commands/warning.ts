@@ -1,11 +1,11 @@
 import type { ChatInputCommandInteraction, Client } from 'discord.js';
 import { visibilityFlags } from '../utils/visibility.js';
-import { MessageFlags, PermissionsBitField, SlashCommandBuilder } from 'discord.js';
+import { PermissionsBitField, SlashCommandBuilder } from 'discord.js';
 import { countActiveByType, createCase } from '../db.js';
 import { applyWarnEscalation } from '../services/escalation.js';
 import { logCase } from '../services/log.js';
 import { sendPunishmentDm } from '../services/notify.js';
-import { buildActionEmbed } from '../utils/embeds.js';
+import { buildActionPayload, quoteLine, withVisibility } from '../utils/embeds.js';
 import { canModerateMember, ensureModerator } from '../utils/permissions.js';
 
 export const data = new SlashCommandBuilder()
@@ -15,7 +15,8 @@ export const data = new SlashCommandBuilder()
   .addStringOption((o) => o.setName('reason').setDescription('Reason for the warning').setRequired(true).setMaxLength(500));
 
 export async function execute(interaction: ChatInputCommandInteraction<'cached'>, client: Client) {
-  await interaction.deferReply({ flags: visibilityFlags(interaction) });
+  const extraFlags = visibilityFlags(interaction);
+  await interaction.deferReply({ flags: extraFlags });
 
   if (!(await ensureModerator(interaction, PermissionsBitField.Flags.ManageMessages, 'Manage Messages'))) {
     return;
@@ -38,25 +39,27 @@ export async function execute(interaction: ChatInputCommandInteraction<'cached'>
   await sendPunishmentDm(user, { guild, caseRow, clientId: client.user?.id ?? '' });
 
   const activeWarns = countActiveByType(guild.id, user.id, 'warn');
-  const embed = buildActionEmbed({
-    action: 'warn',
-    target: user,
-    reason,
-    guildName: guild.name,
-  });
-  embed.addFields({ name: 'Active warnings', value: String(activeWarns), inline: true });
+  const extraLines = [quoteLine('Active warnings', activeWarns)];
 
   try {
     const escalated = await applyWarnEscalation(guild, user.id, client);
     if (escalated) {
-      embed.addFields({
-        name: 'Automatic mute',
-        value: `Reached ${escalated.threshold} warning(s) - mute applied (Case #${escalated.caseRow.case_number}).`,
-      });
+      extraLines.push(
+        quoteLine('Automatic mute', `Reached ${escalated.threshold} warning(s) — mute applied (Case #${escalated.caseRow.case_number}).`),
+      );
     }
   } catch (err) {
     console.error('[warn] Escalation failed:', err);
   }
 
-  await interaction.editReply({ embeds: [embed] });
+  await interaction.editReply(withVisibility(
+    buildActionPayload({
+      action: 'warn',
+      target: user,
+      reason,
+      guildName: guild.name,
+      extraLines,
+    }),
+    extraFlags,
+  ) as Parameters<typeof interaction.editReply>[0]);
 }

@@ -9,8 +9,8 @@ type ParsedTargets =
 
 import { MessageFlags, PermissionsBitField } from 'discord.js';
 import { config } from '../config.js';
-import { errorEmbed, truncate } from '../utils/embeds.js';
-import { buildRoleNotification, buildRoleOperationResult, ROLE_RESULTS_PER_PAGE } from './roleEmbeds.js';
+import { errorPayload, truncate, withVisibility } from '../utils/embeds.js';
+import { buildRoleNotification, buildRoleOperationAuditEmbed, buildRoleOperationResult, ROLE_RESULTS_PER_PAGE } from './roleEmbeds.js';
 import { paginateInteraction } from '../utils/paginate.js';
 import { sendModLog } from './log.js';
 import { applyRoleBranchOperation } from './roleBranchService.js';
@@ -85,7 +85,8 @@ export async function executeRoleOperation(interaction: ChatInputCommandInteract
   await interaction.deferReply({ flags: visibilityFlags(interaction) });
   if (!(await ensureBotPermissions(interaction, PermissionsBitField.Flags.ManageRoles, 'Manage Roles'))) return;
   const parsed = parseUserList(interaction.options.getString('users', true));
-  if (!parsed.ids) return interaction.editReply({ embeds: [errorEmbed(parsed.error ?? 'Invalid user list')] });
+  const errFlags = visibilityFlags(interaction);
+  if (!parsed.ids) return interaction.editReply(withVisibility(errorPayload(parsed.error ?? 'Invalid user list'), errFlags));
 
   const transition = mode === 'promote' || mode === 'demote';
   const targetRole = mode === 'demote'
@@ -95,11 +96,11 @@ export async function executeRoleOperation(interaction: ChatInputCommandInteract
     ? interaction.options.getRole('from_role', mode === 'demote')
     : null;
   if (mode === 'demote' && !explicitFrom) {
-    return interaction.editReply({ embeds: [errorEmbed('Specify from_role to demote a member.')] });
+    return interaction.editReply(withVisibility(errorPayload('Specify from_role to demote a member.'), errFlags));
   }
   const managementError = teamManagementPermissionError(interaction, explicitFrom, targetRole);
   if (managementError) {
-    return interaction.editReply({ embeds: [errorEmbed(managementError)] });
+    return interaction.editReply(withVisibility(errorPayload(managementError), errFlags));
   }
   const scope = roleOperationScope(explicitFrom, targetRole);
   if (!scope && !isTeamManagementRole(targetRole) && !isTeamManagementRole(explicitFrom) &&
@@ -107,7 +108,7 @@ export async function executeRoleOperation(interaction: ChatInputCommandInteract
         { modRoleAllowed: false }))) return;
   for (const role of [targetRole, explicitFrom].filter((role): role is Role => Boolean(role))) {
     const problem = manageableRoleError(interaction, role);
-    if (problem) return interaction.editReply({ embeds: [errorEmbed(problem)] });
+    if (problem) return interaction.editReply(withVisibility(errorPayload(problem), errFlags));
   }
   const reason = interaction.options.getString('reason')?.trim() || null;
   const outcome: { success: string[]; skipped: string[]; dmFailed: string[]; records: RoleOperationRecord[] } = {
@@ -218,7 +219,7 @@ export async function executeRoleOperation(interaction: ChatInputCommandInteract
   const pages = Math.max(1, Math.ceil(outcome.records.length / ROLE_RESULTS_PER_PAGE));
   if (outcome.success.length) {
     for (let page = 0; page < pages; page++) {
-      await sendModLog(interaction.guild, buildRoleOperationResult({
+      await sendModLog(interaction.guild, buildRoleOperationAuditEmbed({
         ...summary, page, audit: true
       }));
     }

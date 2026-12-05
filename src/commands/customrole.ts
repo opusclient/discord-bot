@@ -1,7 +1,14 @@
-import { MessageFlags, PermissionFlagsBits, SlashCommandBuilder, escapeMarkdown } from 'discord.js';
+import { PermissionFlagsBits, SlashCommandBuilder, escapeMarkdown } from 'discord.js';
 import type { ChatInputCommandInteraction, Role } from 'discord.js';
-import { config } from '../config.js';
-import { buildAuditEmbed, errorEmbed, infoEmbed, successEmbed } from '../utils/embeds.js';
+import {
+  buildAuditEmbed,
+  buildV2Payload,
+  errorPayload,
+  infoPayload,
+  quoteLine,
+  successPayload,
+  withVisibility,
+} from '../utils/embeds.js';
 import { visibilityFlags } from '../utils/visibility.js';
 import { sendModLog } from '../services/log.js';
 import { isManagerPlus } from '../services/teamManagement.js';
@@ -46,9 +53,11 @@ async function logChange(interaction: ChatInputCommandInteraction<'cached'>, tit
 }
 
 export async function execute(interaction: ChatInputCommandInteraction<'cached'>) {
-  await interaction.deferReply({ flags: visibilityFlags(interaction) });
+  const extraFlags = visibilityFlags(interaction);
+  const replyErr = (text: string) => interaction.editReply(withVisibility(errorPayload(text), extraFlags));
+  await interaction.deferReply({ flags: extraFlags });
   if (!isManagerPlus(interaction)) {
-    return interaction.editReply({ embeds: [errorEmbed('Only Founder or Manager can manage custom color roles.')] });
+    return replyErr('Only Founder or Manager can manage custom color roles.');
   }
 
   const mode = interaction.options.getSubcommand();
@@ -56,40 +65,48 @@ export async function execute(interaction: ChatInputCommandInteraction<'cached'>
     const requested = interaction.options.getInteger('page') ?? 1;
     const result = listCustomRoles(interaction.guildId, { page: requested });
     if (requested > result.pages) {
-      return interaction.editReply({ embeds: [errorEmbed('There are only ' + result.pages + ' page(s) of custom roles.')] });
+      return replyErr('There are only ' + result.pages + ' page(s) of custom roles.');
     }
     if (!result.total) {
-      return interaction.editReply({ embeds: [infoEmbed('Custom roles', 'No custom color roles have been created yet.')] });
+      return interaction.editReply(withVisibility(infoPayload('Custom roles', 'No custom color roles have been created yet.'), extraFlags));
     }
-    const lines = result.roles.map((row, index) => {
+    const entries = result.roles.map((row, index) => {
       const role = interaction.guild.roles.cache.get(row.role_id);
-      const status = role ? '' : ' | missing from server';
       const color = '#' + Number(row.color).toString(16).toUpperCase().padStart(6, '0');
-      return '`' + String((result.page - 1) * 10 + index + 1).padStart(2, '0') + '` ' +
-        (role ? escapeMarkdown(role.name) : escapeMarkdown(row.role_name)) +
-        ' | `' + color + '` | `' + row.role_id + '`' + status;
+      const num = String((result.page - 1) * 10 + index + 1).padStart(2, '0');
+      const label = role ? escapeMarkdown(role.name) : escapeMarkdown(row.role_name);
+      return [
+        `**${num}  ${label}**`,
+        quoteLine('Color', `\`${color}\`  ·  **ID:** \`${row.role_id}\`${role ? '' : '  ·  *Missing from server*'}`),
+      ].join('\n');
     });
-    return interaction.editReply({
-      embeds: [infoEmbed('Custom roles | Page ' + result.page + '/' + result.pages, lines.join('\n'))
-        .setFooter({ text: result.total + ' custom role(s) | Roles are not hoisted or publicly mentionable' })]
-    });
+    return interaction.editReply(withVisibility(
+      buildV2Payload({
+        eyebrow: 'OPUS CLIENT  ·  CUSTOM ROLES',
+        title: `Custom Roles  ·  Page ${result.page}/${result.pages}`,
+        subtitle: `**${result.total}** tracked custom role(s)`,
+        blocks: entries,
+        footer: 'Roles are not hoisted or publicly mentionable',
+      }),
+      extraFlags,
+    ) as Parameters<typeof interaction.editReply>[0]);
   }
 
   const me = interaction.guild.members.me ?? await interaction.guild.members.fetchMe().catch(() => null);
   if (!me?.permissions.has(PermissionFlagsBits.ManageRoles)) {
-    return interaction.editReply({ embeds: [errorEmbed('Opus System needs Manage Roles to perform this action.')] });
+    return replyErr('Opus System needs Manage Roles to perform this action.');
   }
 
   if (mode === 'create') {
     const parsedName = validateCustomRoleName(interaction.options.getString('name', true));
-    if (!parsedName.value) return interaction.editReply({ embeds: [errorEmbed(parsedName.error ?? 'Invalid role name.')] });
+    if (!parsedName.value) return replyErr(parsedName.error ?? 'Invalid role name.');
     const color = parseRoleColor(interaction.options.getString('color', true));
-    if (color.value === undefined) return interaction.editReply({ embeds: [errorEmbed(color.error ?? 'Invalid role color.')] });
+    if (color.value === undefined) return replyErr(color.error ?? 'Invalid role color.');
     const name = parsedName.value;
 
     if (customRoleNameExists(interaction.guildId, name) ||
         interaction.guild.roles.cache.some(role => role.name.toLocaleLowerCase() === name.toLocaleLowerCase())) {
-      return interaction.editReply({ embeds: [errorEmbed('A role with this name already exists. Choose a unique name.')] });
+      return replyErr('A role with this name already exists. Choose a unique name.');
     }
 
     const role = await interaction.guild.roles.create({
@@ -113,39 +130,50 @@ export async function execute(interaction: ChatInputCommandInteraction<'cached'>
       throw error;
     }
     await logChange(interaction, 'Custom role created', role.id, role.name, color.hex);
-    return interaction.editReply({
-      embeds: [successEmbed('Created **' + escapeMarkdown(role.name) + '** with color `' + color.hex +
-        '`.\nRole ID: `' + role.id + '`\nDisplay separately: `Off` | Mentionable: `Off` | Permissions: `None`',
-      'Custom role created')]
-    });
+    return interaction.editReply(withVisibility(
+      successPayload(
+        [
+          `Created **${escapeMarkdown(role.name)}**`,
+          `**Color:** \`${color.hex}\``,
+          `**Role ID:** \`${role.id}\``,
+          '**Flags:** Display separately `Off`  ·  Mentionable `Off`  ·  Permissions `None`',
+        ].join('\n'),
+        'Custom role created',
+        { color: color.value },
+      ),
+      extraFlags,
+    ) as Parameters<typeof interaction.editReply>[0]);
   }
 
   if (mode === 'delete') {
     if (!interaction.options.getBoolean('confirm', true)) {
-      return interaction.editReply({ embeds: [errorEmbed('Deletion cancelled. Set `confirm: true` only when you want to permanently remove the role.')] });
+      return replyErr('Deletion cancelled. Set `confirm: true` only when you want to permanently remove the role.');
     }
     const role = interaction.options.getRole('role', true) as Role;
     const tracked = getCustomRole(interaction.guildId, role.id);
     if (!tracked) {
-      return interaction.editReply({ embeds: [errorEmbed('This role is not registered as a custom color role. Staff, system and other roles are protected.')] });
+      return replyErr('This role is not registered as a custom color role. Staff, system and other roles are protected.');
     }
     if (role.managed || role.id === interaction.guildId || role.position >= me.roles.highest.position) {
-      return interaction.editReply({ embeds: [errorEmbed('The bot cannot delete this role due to role hierarchy or Discord restrictions.')] });
+      return replyErr('The bot cannot delete this role due to role hierarchy or Discord restrictions.');
     }
     if (interaction.user.id !== interaction.guild.ownerId &&
         role.position >= interaction.member.roles.highest.position) {
-      return interaction.editReply({ embeds: [errorEmbed('You cannot delete a role at or above your own role hierarchy.')] });
+      return replyErr('You cannot delete a role at or above your own role hierarchy.');
     }
     const label = role.name;
     const color = '#' + Number(tracked.color).toString(16).toUpperCase().padStart(6, '0');
     await role.delete('Custom color role deleted by ' + interaction.user.id);
     untrackCustomRole(interaction.guildId, role.id);
     await logChange(interaction, 'Custom role deleted', role.id, label, color);
-    return interaction.editReply({
-      embeds: [successEmbed('Deleted custom role **' + escapeMarkdown(label) +
-        '** (`' + role.id + '`).\nThe role was removed from every member who held it.', 'Custom role deleted')]
-    });
+    return interaction.editReply(withVisibility(
+      successPayload(
+        `Deleted custom role **${escapeMarkdown(label)}** (\`${role.id}\`)\nThe role was removed from every member who held it.`,
+        'Custom role deleted',
+      ),
+      extraFlags,
+    ) as Parameters<typeof interaction.editReply>[0]);
   }
 
-  return interaction.editReply({ embeds: [errorEmbed('Unsupported custom role operation.')] });
+  return replyErr('Unsupported custom role operation.');
 }

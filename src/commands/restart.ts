@@ -1,8 +1,8 @@
-import type { ChatInputCommandInteraction, Client } from 'discord.js';
+import type { ChatInputCommandInteraction } from 'discord.js';
 import { visibilityFlags } from '../utils/visibility.js';
-import { PermissionsBitField, SlashCommandBuilder } from 'discord.js';
+import { SlashCommandBuilder } from 'discord.js';
 import { restartProcess } from '../services/restart.js';
-import { successEmbed } from '../utils/embeds.js';
+import { successPayload, withVisibility } from '../utils/embeds.js';
 import { ensureBotController } from '../utils/permissions.js';
 
 export const data = new SlashCommandBuilder()
@@ -12,15 +12,13 @@ export const data = new SlashCommandBuilder()
 export async function execute(interaction: ChatInputCommandInteraction<'cached'>) {
   if (!(await ensureBotController(interaction))) return;
 
-  await interaction.reply({
-    flags: visibilityFlags(interaction),
-    embeds: [
-      successEmbed(
-        'Restarting... The bot boots back on its own within a few seconds and automatically re-runs the full setup. No action is needed.',
-        'Restart',
-      ),
-    ],
-  });
+  await interaction.reply(withVisibility(
+    successPayload(
+      'Restarting... The bot boots back on its own within a few seconds and automatically re-runs the full setup. No action is needed.',
+      'Restart',
+    ),
+    visibilityFlags(interaction),
+  ) as Parameters<typeof interaction.reply>[0]);
 
   // Give Discord a moment to deliver the reply before the process exits.
   setTimeout(() => {

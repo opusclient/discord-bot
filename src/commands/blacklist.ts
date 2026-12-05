@@ -1,9 +1,9 @@
 import type { ChatInputCommandInteraction, Client } from 'discord.js';
 import { visibilityFlags } from '../utils/visibility.js';
-import { MessageFlags, PermissionsBitField, SlashCommandBuilder } from 'discord.js';
+import { PermissionsBitField, SlashCommandBuilder } from 'discord.js';
 import { createCase, getActiveCases } from '../db.js';
 import { logCase } from '../services/log.js';
-import { buildCaseEmbed, errorEmbed } from '../utils/embeds.js';
+import { buildCasePayload, errorPayload, withVisibility } from '../utils/embeds.js';
 import { canModerateMember, ensureModerator } from '../utils/permissions.js';
 
 export const data = new SlashCommandBuilder()
@@ -13,13 +13,14 @@ export const data = new SlashCommandBuilder()
   .addStringOption(o => o.setName('reason').setDescription('Reason for blacklisting').setRequired(true).setMaxLength(500));
 
 export async function execute(interaction: ChatInputCommandInteraction<'cached'>, client: Client) {
-  await interaction.deferReply({ flags: visibilityFlags(interaction) });
+  const extraFlags = visibilityFlags(interaction);
+  await interaction.deferReply({ flags: extraFlags });
   if (!(await ensureModerator(interaction, PermissionsBitField.Flags.ManageGuild, 'Manage Server', { modRoleAllowed: false }))) return;
   const user = interaction.options.getUser('user', true);
   const member = await interaction.guild.members.fetch(user.id).catch(() => null);
   if (member && !(await canModerateMember(interaction, member))) return;
   if (getActiveCases(interaction.guildId, user.id, 'blacklisted').length) {
-    await interaction.editReply({ embeds: [errorEmbed('This user already has an active blacklist case.')] });
+    await interaction.editReply(withVisibility(errorPayload('This user already has an active blacklist case.'), extraFlags));
     return;
   }
   const caseRow = createCase({
@@ -30,9 +31,11 @@ export async function execute(interaction: ChatInputCommandInteraction<'cached'>
     reason: interaction.options.getString('reason', true)
   });
   await logCase(interaction.guild, caseRow, { clientId: client.user?.id ?? '' });
-  await interaction.editReply({
-    embeds: [buildCaseEmbed(caseRow, { clientId: client.user?.id ?? '' }).setDescription(
-      'Blacklist record created for <@' + user.id + '>.\nNo automatic enforcement is enabled yet.\nReason: ' + caseRow.reason
-    )]
-  });
+  await interaction.editReply(withVisibility(
+    buildCasePayload(caseRow, {
+      clientId: client.user?.id ?? '',
+      summaryLine: `Blacklist record created for <@${user.id}>.\n-# No automatic enforcement is enabled yet.`,
+    }),
+    extraFlags,
+  ) as Parameters<typeof interaction.editReply>[0]);
 }

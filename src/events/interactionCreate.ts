@@ -1,6 +1,7 @@
 import { reviewAuthorityInteraction } from '../services/roleIntegrity.js';
 import { Events, MessageFlags } from 'discord.js';
-import type { Interaction, Client, ButtonInteraction, ChatInputCommandInteraction, EmbedBuilder } from 'discord.js';
+import type { Interaction, Client, ButtonInteraction, ChatInputCommandInteraction } from 'discord.js';
+import type { V2Payload } from '../utils/embeds.js';
 
 type SystemClient = Client & {
   commands: Map<string, { execute(interaction: ChatInputCommandInteraction, client: Client): Promise<unknown> }>;
@@ -9,11 +10,11 @@ type SystemClient = Client & {
 const permissionError = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
-const actionEmbed = (result: { error?: string; success?: string }): EmbedBuilder =>
-  result.error ? errorEmbed(result.error) : successEmbed(result.success ?? 'Action completed.');
+const actionPayload = (result: { error?: string; success?: string }): V2Payload =>
+  result.error ? errorPayload(result.error) : successPayload(result.success ?? 'Action completed.');
 
 import { config } from '../config.js';
-import { errorEmbed, successEmbed } from '../utils/embeds.js';
+import { errorPayload, successPayload, withVisibility } from '../utils/embeds.js';
 import { isConfiguredGuild } from '../utils/permissions.js';
 import { buildHelpPanel, parseHelpPanelId } from '../services/helpPanel.js';
 import { canViewStaffHelp } from '../commands/help.js';
@@ -46,14 +47,12 @@ async function handleVerifyInteraction(interaction: ButtonInteraction, client: S
     console.error('[verify] Verification failed:', permissionError(err));
     return { error: 'Verification failed. Try again in a moment.' };
   });
-  const embed = ('error' in result && result.error)
-    ? errorEmbed(result.error)
+  const payload = ('error' in result && result.error)
+    ? errorPayload(result.error)
     : ('already' in result && result.already)
-      ? successEmbed('You are already verified - nothing to do.', 'Already verified')
-      : successEmbed('Your verification is complete.', 'Verified');
-  const options: { embeds: EmbedBuilder[]; flags?: MessageFlags.Ephemeral } = { embeds: [embed] };
-  if (!fromDm) options.flags = MessageFlags.Ephemeral;
-  await interaction.reply(options).catch(() => {});
+      ? successPayload('You are already verified — nothing to do.', 'Already verified')
+      : successPayload('Your verification is complete.', 'Verified');
+  await interaction.reply(withVisibility(payload, fromDm ? 0 : MessageFlags.Ephemeral) as Parameters<typeof interaction.reply>[0]).catch(() => {});
 
   const member = 'member' in result ? result.member : null;
   if ('verified' in result && result.verified && member) {
@@ -80,12 +79,10 @@ export async function execute(interaction: Interaction, client: SystemClient): P
         ? `This bot only operates in the configured server (ID: ${config.guildId}).`
         : 'Open config.json, set `guildId` to your server ID, then restart the bot.';
       await interaction
-        .reply({
-          embeds: [
-            errorEmbed(reason, 'Bot not configured for this server'),
-          ],
-          flags: MessageFlags.Ephemeral,
-        })
+        .reply(withVisibility(
+          errorPayload(reason, 'Bot not configured for this server'),
+          MessageFlags.Ephemeral,
+        ) as Parameters<typeof interaction.reply>[0])
         .catch(() => {});
     }
     return;
@@ -130,7 +127,7 @@ export async function execute(interaction: Interaction, client: SystemClient): P
   if (cached.isStringSelectMenu() && cached.customId === TICKET_SELECT_ID) {
     const typeKey = cached.values[0];
     if (!Object.hasOwn(TICKET_TYPES, typeKey)) {
-      await cached.reply({ embeds: [errorEmbed('Invalid ticket category.')], flags: MessageFlags.Ephemeral });
+      await cached.reply(withVisibility(errorPayload('Invalid ticket category.'), MessageFlags.Ephemeral) as Parameters<typeof cached.reply>[0]);
       return;
     }
     await cached.showModal(buildTicketPurposeModal(typeKey));
@@ -146,7 +143,7 @@ export async function execute(interaction: Interaction, client: SystemClient): P
     const typeKey = parseTicketModalType(cached.customId)!;
     const purpose = cached.fields.getTextInputValue(TICKET_PURPOSE_INPUT_ID).trim();
     if (purpose.length < 10) {
-      await cached.reply({ embeds: [errorEmbed('Please describe the purpose in at least 10 characters.')], flags: MessageFlags.Ephemeral });
+      await cached.reply(withVisibility(errorPayload('Please describe the purpose in at least 10 characters.'), MessageFlags.Ephemeral) as Parameters<typeof cached.reply>[0]);
       return;
     }
     await cached.deferReply({ flags: MessageFlags.Ephemeral });
@@ -155,19 +152,19 @@ export async function execute(interaction: Interaction, client: SystemClient): P
       return { error: 'Opening the ticket failed. Please try again.' };
     });
     const type = TICKET_TYPES[typeKey];
-    const embed = 'error' in result && result.error
-      ? errorEmbed(result.error)
+    const payload = 'error' in result && result.error
+      ? errorPayload(result.error)
       : 'channel' in result && result.channel
-        ? successEmbed('**' + type.label + '** created: <#' + result.channel.id + '>')
-        : errorEmbed('Ticket creation did not return a channel.');
-    await cached.editReply({ embeds: [embed] }).catch(() => {});
+        ? successPayload('**' + type.label + '** created: <#' + result.channel.id + '>', 'Ticket opened')
+        : errorPayload('Ticket creation did not return a channel.');
+    await cached.editReply(withVisibility(payload, MessageFlags.Ephemeral) as Parameters<typeof cached.editReply>[0]).catch(() => {});
     return;
   }
 
   if (cached.isButton() && cached.customId === TICKET_CLAIM_BUTTON_ID) {
     const ticket = getTicketForChannel(cached.guildId, cached.channelId);
     if (!ticket) {
-      await cached.reply({ embeds: [errorEmbed('This channel is not an open ticket.')], flags: MessageFlags.Ephemeral });
+      await cached.reply(withVisibility(errorPayload('This channel is not an open ticket.'), MessageFlags.Ephemeral) as Parameters<typeof cached.reply>[0]);
       return;
     }
     await cached.deferReply({ flags: MessageFlags.Ephemeral });
@@ -175,12 +172,10 @@ export async function execute(interaction: Interaction, client: SystemClient): P
       console.error('[tickets] Claim failed:', error.message);
       return { error: 'Claiming the ticket failed.' };
     });
-    await cached.editReply({
-      embeds: [
-        result.error ? errorEmbed(result.error) :
-          successEmbed('claimed' in result && result.claimed ? 'Ticket claimed.' : 'Ticket unclaimed.')
-      ],
-    }).catch(() => {});
+    const payload = result.error
+      ? errorPayload(result.error)
+      : successPayload('claimed' in result && result.claimed ? 'Ticket claimed.' : 'Ticket unclaimed.');
+    await cached.editReply(withVisibility(payload, MessageFlags.Ephemeral) as Parameters<typeof cached.editReply>[0]).catch(() => {});
     return;
   }
 
@@ -188,12 +183,12 @@ export async function execute(interaction: Interaction, client: SystemClient): P
   if (cached.isButton() && cached.customId === TICKET_CLOSE_BUTTON_ID) {
     const ticket = getTicketForChannel(cached.guildId, cached.channelId);
     if (!ticket) {
-      await cached.reply({ embeds: [errorEmbed('This channel is not an open ticket.')], flags: MessageFlags.Ephemeral }).catch(() => {});
+      await cached.reply(withVisibility(errorPayload('This channel is not an open ticket.'), MessageFlags.Ephemeral) as Parameters<typeof cached.reply>[0]).catch(() => {});
       return;
     }
     if (!canManageTicket(ticket, cached.member)) {
       await cached
-        .reply({ embeds: [errorEmbed('Only the ticket owner or staff can close this ticket.')], flags: MessageFlags.Ephemeral })
+        .reply(withVisibility(errorPayload('Only the ticket owner or staff can close this ticket.'), MessageFlags.Ephemeral) as Parameters<typeof cached.reply>[0])
         .catch(() => {});
       return;
     }
@@ -202,10 +197,10 @@ export async function execute(interaction: Interaction, client: SystemClient): P
       console.error('[tickets] Close failed:', err.message);
       return { error: 'Closing the ticket failed. Try again in a moment.' };
     });
-    const embed = result?.error
-      ? errorEmbed(result.error)
-      : successEmbed('Ticket closed. The channel has been deleted - the transcript went to the ticket log.');
-    await cached.editReply({ embeds: [embed] }).catch(() => {});
+    const payload = result?.error
+      ? errorPayload(result.error)
+      : successPayload('Ticket closed. The channel has been deleted — the transcript went to the ticket log.', 'Ticket closed');
+    await cached.editReply(withVisibility(payload, MessageFlags.Ephemeral) as Parameters<typeof cached.editReply>[0]).catch(() => {});
     return;
   }
 
@@ -216,7 +211,7 @@ export async function execute(interaction: Interaction, client: SystemClient): P
       return { error: 'Could not open the rename dialog. Try again in a moment.' };
     });
     if (result?.error) {
-      await cached.reply({ embeds: [errorEmbed(result.error)], flags: MessageFlags.Ephemeral }).catch(() => {});
+      await cached.reply(withVisibility(errorPayload(result.error), MessageFlags.Ephemeral) as Parameters<typeof cached.reply>[0]).catch(() => {});
     } else {
       if ('modal' in result && result.modal) await cached.showModal(result.modal).catch(() => {});
     }
@@ -228,8 +223,7 @@ export async function execute(interaction: Interaction, client: SystemClient): P
       console.error('[voice] Rename failed:', err.message);
       return { error: 'Could not rename the room. Try again in a moment.' };
     });
-    const embed = actionEmbed(result);
-    await cached.reply({ embeds: [embed], flags: MessageFlags.Ephemeral }).catch(() => {});
+    await cached.reply(withVisibility(actionPayload(result), MessageFlags.Ephemeral) as Parameters<typeof cached.reply>[0]).catch(() => {});
     return;
   }
 
@@ -238,8 +232,7 @@ export async function execute(interaction: Interaction, client: SystemClient): P
       console.error('[voice] Privacy toggle failed:', err.message);
       return { error: 'Could not change the privacy. Try again in a moment.' };
     });
-    const embed = actionEmbed(result);
-    await cached.reply({ embeds: [embed], flags: MessageFlags.Ephemeral }).catch(() => {});
+    await cached.reply(withVisibility(actionPayload(result), MessageFlags.Ephemeral) as Parameters<typeof cached.reply>[0]).catch(() => {});
     return;
   }
 
@@ -248,8 +241,7 @@ export async function execute(interaction: Interaction, client: SystemClient): P
       console.error('[voice] Limit change failed:', err.message);
       return { error: 'Could not set the user limit. Try again in a moment.' };
     });
-    const embed = actionEmbed(result);
-    await cached.reply({ embeds: [embed], flags: MessageFlags.Ephemeral }).catch(() => {});
+    await cached.reply(withVisibility(actionPayload(result), MessageFlags.Ephemeral) as Parameters<typeof cached.reply>[0]).catch(() => {});
     return;
   }
 
@@ -258,8 +250,7 @@ export async function execute(interaction: Interaction, client: SystemClient): P
       console.error('[voice] Invite failed:', err.message);
       return { error: 'Could not invite members. Try again in a moment.' };
     });
-    const embed = actionEmbed(result);
-    await cached.reply({ embeds: [embed], flags: MessageFlags.Ephemeral }).catch(() => {});
+    await cached.reply(withVisibility(actionPayload(result), MessageFlags.Ephemeral) as Parameters<typeof cached.reply>[0]).catch(() => {});
     return;
   }
 
@@ -274,14 +265,14 @@ export async function execute(interaction: Interaction, client: SystemClient): P
       console.error('[selfroles] Toggle failed:', err.message);
       return { error: 'Toggling the role failed. Try again in a moment.' };
     });
-    const embed = 'error' in result && result.error
-      ? errorEmbed(result.error)
+    const payload = 'error' in result && result.error
+      ? errorPayload(result.error)
       : 'role' in result && result.role
         ? ('removed' in result && result.removed
-          ? successEmbed(`Removed the **${result.role.name}** role.`, 'Role removed')
-          : successEmbed(`Added the **${result.role.name}** role.`, 'Role added'))
-        : errorEmbed('Role update did not return a role.');
-    await cached.reply({ embeds: [embed], flags: MessageFlags.Ephemeral }).catch(() => {});
+          ? successPayload(`Removed the **${result.role.name}** role.`, 'Role removed')
+          : successPayload(`Added the **${result.role.name}** role.`, 'Role added'))
+        : errorPayload('Role update did not return a role.');
+    await cached.reply(withVisibility(payload, MessageFlags.Ephemeral) as Parameters<typeof cached.reply>[0]).catch(() => {});
     return;
   }
 
@@ -298,10 +289,10 @@ export async function execute(interaction: Interaction, client: SystemClient): P
 
   const command = client.commands.get(cached.commandName);
   if (!command) {
-    await cached.reply({
-      embeds: [errorEmbed('This command is no longer registered in Opus System. Ask staff to refresh the slash-command registry.')],
-      flags: visibilityFlags(cached),
-    }).catch(() => {});
+    await cached.reply(withVisibility(
+      errorPayload('This command is no longer registered in Opus System. Ask staff to refresh the slash-command registry.'),
+      visibilityFlags(cached),
+    ) as Parameters<typeof cached.reply>[0]).catch(() => {});
     return;
   }
 
@@ -309,10 +300,13 @@ export async function execute(interaction: Interaction, client: SystemClient): P
     await command.execute(cached, client);
   } catch (err) {
     console.error(`[command:${cached.commandName}]`, err);
-    const embed = errorEmbed('Something went wrong while running this command. Check the bot logs for details.');
+    const payload = withVisibility(
+      errorPayload('Something went wrong while running this command. Check the bot logs for details.'),
+      visibilityFlags(cached),
+    );
     try {
-      if (cached.deferred || cached.replied) await cached.editReply({ embeds: [embed] });
-      else await cached.reply({ embeds: [embed], flags: visibilityFlags(cached) });
+      if (cached.deferred || cached.replied) await cached.editReply(payload as Parameters<typeof cached.editReply>[0]);
+      else await cached.reply(payload as Parameters<typeof cached.reply>[0]);
     } catch {
       // cached already expired
     }

@@ -2,17 +2,30 @@ import { visibilityFlags } from './visibility.js';
 import { MessageFlags, PermissionsBitField } from 'discord.js';
 import type { ChatInputCommandInteraction, GuildMember, Guild, Role, Message, PermissionResolvable, EmbedBuilder } from 'discord.js';
 import { config } from '../config.js';
-import { errorEmbed } from './embeds.js';
+import { errorPayload, isV2Payload, withVisibility } from './embeds.js';
+import type { V2Payload } from './embeds.js';
 
 // ---------- Interaction helpers ----------
 
-export async function replyEphemeral(interaction: ChatInputCommandInteraction<'cached'>, embed: EmbedBuilder): Promise<void> {
+export async function replyEphemeral(interaction: ChatInputCommandInteraction<'cached'>, payload: V2Payload | EmbedBuilder): Promise<void> {
+  const extraFlags = visibilityFlags(interaction);
+  if (isV2Payload(payload)) {
+    const options = withVisibility(payload, extraFlags);
+    if (interaction.deferred && !interaction.replied) {
+      await interaction.editReply(options as Parameters<typeof interaction.editReply>[0]);
+    } else if (interaction.replied) {
+      await interaction.followUp(options as Parameters<typeof interaction.followUp>[0]);
+    } else {
+      await interaction.reply(options as Parameters<typeof interaction.reply>[0]);
+    }
+    return;
+  }
   if (interaction.deferred && !interaction.replied) {
-    await interaction.editReply({ embeds: [embed] });
+    await interaction.editReply({ embeds: [payload] });
   } else if (interaction.replied) {
-    await interaction.followUp({ embeds: [embed], flags: visibilityFlags(interaction) });
+    await interaction.followUp({ embeds: [payload], flags: extraFlags });
   } else {
-    await interaction.reply({ embeds: [embed], flags: visibilityFlags(interaction) });
+    await interaction.reply({ embeds: [payload], flags: extraFlags });
   }
 }
 
@@ -45,7 +58,7 @@ export async function ensureBotController(interaction: ChatInputCommandInteracti
       (isBotController(interaction.member) || interaction.member?.permissions?.has?.(PermissionsBitField.Flags.ManageGuild))) {
     return true;
   }
-  await replyEphemeral(interaction, errorEmbed('You need the Discord Developer bot-control role or the existing Manage Server authorization.'));
+  await replyEphemeral(interaction, errorPayload('You need the Discord Developer bot-control role or the existing Manage Server authorization.'));
   return false;
 }
 
@@ -90,21 +103,21 @@ export async function ensureModerator(interaction: ChatInputCommandInteraction<'
   if (isConfiguredGuild(interaction.guildId) && hasModPermission(interaction.member, permissionFlag, { modRoleAllowed })) {
     return true;
   }
-  await replyEphemeral(interaction, errorEmbed(deniedMessage(permissionLabel, modRoleAllowed)));
+  await replyEphemeral(interaction, errorPayload(deniedMessage(permissionLabel, modRoleAllowed)));
   return false;
 }
 
 export async function ensureBotPermissions(interaction: ChatInputCommandInteraction<'cached'>, permissionFlag: PermissionResolvable, permissionLabel: string): Promise<boolean> {
   const me = interaction.guild.members.me;
   if (me?.permissions.has(permissionFlag)) return true;
-  await replyEphemeral(interaction, errorEmbed(`The bot is missing the **${permissionLabel}** permission.`));
+  await replyEphemeral(interaction, errorPayload(`The bot is missing the **${permissionLabel}** permission.`));
   return false;
 }
 
 export async function canModerateMember(interaction: ChatInputCommandInteraction<'cached'>, targetMember: GuildMember): Promise<boolean> {
   const me = interaction.guild.members.me;
   const deny = async (text: string): Promise<boolean> => {
-    await replyEphemeral(interaction, errorEmbed(text));
+    await replyEphemeral(interaction, errorPayload(text));
     return false;
   };
 
@@ -130,7 +143,7 @@ export async function canModerateMember(interaction: ChatInputCommandInteraction
 
 export function ensureModeratorMessage(message: Message<true>, permissionFlag: PermissionResolvable, permissionLabel: string, { modRoleAllowed = true }: { modRoleAllowed?: boolean } = {}): boolean {
   if (hasModPermission(message.member, permissionFlag, { modRoleAllowed })) return true;
-  message.reply({ embeds: [errorEmbed(deniedMessage(permissionLabel, modRoleAllowed))] });
+  message.reply(errorPayload(deniedMessage(permissionLabel, modRoleAllowed)) as Parameters<typeof message.reply>[0]);
   return false;
 }
 
@@ -160,7 +173,7 @@ export function roleAssignabilityError(guild: Guild, role: Role | null | undefin
 export function canModerateMemberMessage(message: Message<true>, targetMember: GuildMember): boolean {
   const me = message.guild.members.me;
   const deny = (text: string): boolean => {
-    message.reply({ embeds: [errorEmbed(text)] });
+    message.reply(errorPayload(text) as Parameters<typeof message.reply>[0]);
     return false;
   };
 

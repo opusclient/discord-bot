@@ -22,7 +22,7 @@ import {
 import { applyWarnEscalation } from '../services/escalation.js';
 import {
   INSTALL_DELAYING_STATUSES,
-  buildSetupSummaryEmbed,
+  buildSetupSummaryPayload,
   runInstall,
   runUninstall,
 } from '../services/install.js';
@@ -55,14 +55,18 @@ import { formatDuration, parseDuration } from '../utils/duration.js';
 import {
   baseEmbed,
   buildActionEmbed,
-  buildCaseEmbed,
-  buildPunishmentsEmbed,
-  errorEmbed,
-  infoEmbed,
-  successEmbed,
+  buildActionPayload,
+  buildCasePayload,
+  buildPunishmentsPayload,
+  buildV2Payload,
+  errorPayload,
+  infoPayload,
+  quoteLine,
+  successPayload,
   truncate,
   ts,
 } from '../utils/embeds.js';
+import type { V2Payload } from '../utils/embeds.js';
 import { paginateMessage } from '../utils/paginate.js';
 import {
   canModerateMemberMessage,
@@ -171,19 +175,27 @@ function parseDurationArgs(args: string[]): { durationInput: string | null; reas
 
 const isMember = (target: ResolvedMember | null): target is GuildMember => typeof (target as GuildMember | null)?.roles !== 'undefined';
 const toUser = (target: ResolvedMember): User => (isMember(target) ? target.user : target);
+const replyV2 = (message: GuildMessage, payload: V2Payload) =>
+  message.reply(payload as Parameters<typeof message.reply>[0]);
+const replyErr = (message: GuildMessage, text: string, title?: string) =>
+  replyV2(message, errorPayload(text, title));
+const replyOk = (message: GuildMessage, text: string, title?: string) =>
+  replyV2(message, successPayload(text, title));
+const replyInfo = (message: GuildMessage, title: string, text: string) =>
+  replyV2(message, infoPayload(title, text));
 
 // ---------- Commands ----------
 
 async function muteCommand(message: GuildMessage, args: string[], client: Client) {
   if (!ensureModeratorMessage(message, PermissionsBitField.Flags.ManageRoles, 'Manage Roles')) return;
   if (!message.guild.members.me?.permissions.has(PermissionsBitField.Flags.ManageRoles)) {
-    return message.reply({ embeds: [errorEmbed('The bot is missing the **Manage Roles** permission.')] });
+    return replyErr(message, 'The bot is missing the **Manage Roles** permission.');
   }
 
   const resolved = await resolveTargetArgs(message.guild, args);
-  if (!resolved) return message.reply({ embeds: [errorEmbed('No member matched that exactly. Mention them, use their user ID, or type their exact username / display name.')] });
+  if (!resolved) return replyErr(message, 'No member matched that exactly. Mention them, use their user ID, or type their exact username / display name.');
   const target = resolved.target;
-  if (!isMember(target)) return message.reply({ embeds: [errorEmbed('That user is not in this server.')] });
+  if (!isMember(target)) return replyErr(message, 'That user is not in this server.');
   if (!canModerateMemberMessage(message, target)) return;
 
   const { durationInput, reason } = parseDurationArgs(resolved.rest);
@@ -191,40 +203,37 @@ async function muteCommand(message: GuildMessage, args: string[], client: Client
   try {
     durationMs = parseDuration(durationInput);
   } catch (err) {
-    return message.reply({ embeds: [errorEmbed((err instanceof Error ? err.message : String(err)))] });
+    return replyErr(message, (err instanceof Error ? err.message : String(err)));
   }
   if (durationMs && durationMs > MAX_MUTE_MS) {
-    return message.reply({ embeds: [errorEmbed(`Maximum mute duration is ${formatDuration(MAX_MUTE_MS)}.`)] });
+    return replyErr(message, `Maximum mute duration is ${formatDuration(MAX_MUTE_MS)}.`);
   }
 
   const active = getActiveCases(message.guild.id, target.id, 'mute');
   if (active.length) {
-    return message.reply({
-      embeds: [errorEmbed(`<@${target.id}> is already muted (Case #${active[0].case_number}). Use \`${config.prefix}unmute\` first.`)],
-    });
+    return replyErr(message, `<@${target.id}> is already muted (Case #${active[0].case_number}). Use \`${config.prefix}unmute\` first.`);
   }
 
   try {
-    const { caseRow } = await applyMute(message.guild, target, {
+    await applyMute(message.guild, target, {
       moderatorId: message.author.id,
       reason,
       durationMs,
       clientId: client.user?.id ?? '',
     });
-    await message.reply({
-      embeds: [
-        buildActionEmbed({
-          action: 'mute',
-          target: target.user,
-          durationMs,
-          reason,
-          guildName: message.guild.name,
-        }),
-      ],
-    });
+    await replyV2(
+      message,
+      buildActionPayload({
+        action: 'mute',
+        target: target.user,
+        durationMs,
+        reason,
+        guildName: message.guild.name,
+      }),
+    );
   } catch (err) {
     console.error('[prefix:mute]', err);
-    await message.reply({ embeds: [errorEmbed(`Could not mute: ${(err instanceof Error ? err.message : String(err))}`)] });
+    await replyErr(message, `Could not mute: ${(err instanceof Error ? err.message : String(err))}`);
   }
 }
 
@@ -232,7 +241,7 @@ async function unmuteCommand(message: GuildMessage, args: string[], client: Clie
   if (!ensureModeratorMessage(message, PermissionsBitField.Flags.ManageRoles, 'Manage Roles')) return;
 
   const resolved = await resolveTargetArgs(message.guild, args);
-  if (!resolved) return message.reply({ embeds: [errorEmbed('No member matched that exactly. Mention them, use their user ID, or type their exact username / display name.')] });
+  if (!resolved) return replyErr(message, 'No member matched that exactly. Mention them, use their user ID, or type their exact username / display name.');
   const target = resolved.target;
 
   const reason = resolved.rest.join(' ').trim() || null;
@@ -244,33 +253,32 @@ async function unmuteCommand(message: GuildMessage, args: string[], client: Clie
       reason,
       clientId: client.user?.id ?? '',
     });
-    if (!caseRow) return message.reply({ embeds: [errorEmbed(`<@${target.id}> is not muted.`)] });
-    await message.reply({
-      embeds: [
-        buildActionEmbed({
-          action: 'unmute',
-          target: toUser(target),
-          reason,
-          guildName: message.guild.name,
-        }),
-      ],
-    });
+    if (!caseRow) return replyErr(message, `<@${target.id}> is not muted.`);
+    await replyV2(
+      message,
+      buildActionPayload({
+        action: 'unmute',
+        target: toUser(target),
+        reason,
+        guildName: message.guild.name,
+      }),
+    );
   } catch (err) {
     console.error('[prefix:unmute]', err);
-    await message.reply({ embeds: [errorEmbed(`Could not unmute: ${(err instanceof Error ? err.message : String(err))}`)] });
+    await replyErr(message, `Could not unmute: ${(err instanceof Error ? err.message : String(err))}`);
   }
 }
 
 async function kickCommand(message: GuildMessage, args: string[], client: Client) {
   if (!ensureModeratorMessage(message, PermissionsBitField.Flags.KickMembers, 'Kick Members', { modRoleAllowed: false })) return;
   if (!message.guild.members.me?.permissions.has(PermissionsBitField.Flags.KickMembers)) {
-    return message.reply({ embeds: [errorEmbed('The bot is missing the **Kick Members** permission.')] });
+    return replyErr(message, 'The bot is missing the **Kick Members** permission.');
   }
 
   const resolved = await resolveTargetArgs(message.guild, args);
-  if (!resolved) return message.reply({ embeds: [errorEmbed('No member matched that exactly. Mention them, use their user ID, or type their exact username / display name.')] });
+  if (!resolved) return replyErr(message, 'No member matched that exactly. Mention them, use their user ID, or type their exact username / display name.');
   const target = resolved.target;
-  if (!isMember(target)) return message.reply({ embeds: [errorEmbed('That user is not in this server.')] });
+  if (!isMember(target)) return replyErr(message, 'That user is not in this server.');
   if (!canModerateMemberMessage(message, target)) return;
 
   const reason = resolved.rest.join(' ').trim() || null;
@@ -286,45 +294,44 @@ async function kickCommand(message: GuildMessage, args: string[], client: Client
     await target.kick(`Case #${caseRow.case_number} by ${message.author.tag}${reason ? `: ${reason}` : ''}`.slice(0, 512));
   } catch (err) {
     hideCase(caseRow.id);
-    return message.reply({ embeds: [errorEmbed(`Could not kick: ${(err instanceof Error ? err.message : String(err))}`)] });
+    return replyErr(message, `Could not kick: ${(err instanceof Error ? err.message : String(err))}`);
   }
   await logCase(message.guild, caseRow, { clientId: client.user?.id ?? '' });
-  await message.reply({
-    embeds: [
-      buildActionEmbed({
-        action: 'kick',
-        target: target.user,
-        reason,
-        guildName: message.guild.name,
-      }),
-    ],
-  });
+  await replyV2(
+    message,
+    buildActionPayload({
+      action: 'kick',
+      target: target.user,
+      reason,
+      guildName: message.guild.name,
+    }),
+  );
 }
 
 async function banCommand(message: GuildMessage, args: string[], client: Client) {
   if (!ensureModeratorMessage(message, PermissionsBitField.Flags.BanMembers, 'Ban Members', { modRoleAllowed: false })) return;
   if (!message.guild.members.me?.permissions.has(PermissionsBitField.Flags.BanMembers)) {
-    return message.reply({ embeds: [errorEmbed('The bot is missing the **Ban Members** permission.')] });
+    return replyErr(message, 'The bot is missing the **Ban Members** permission.');
   }
 
   const resolved = await resolveTargetArgs(message.guild, args);
-  if (!resolved) return message.reply({ embeds: [errorEmbed('No member matched that exactly. Mention them, use their user ID, or type their exact username / display name.')] });
+  if (!resolved) return replyErr(message, 'No member matched that exactly. Mention them, use their user ID, or type their exact username / display name.');
   const target = resolved.target;
-  if (target.id === (client.user?.id ?? '')) return message.reply({ embeds: [errorEmbed('I cannot ban myself.')] });
+  if (target.id === (client.user?.id ?? '')) return replyErr(message, 'I cannot ban myself.');
   if (isMember(target) && !canModerateMemberMessage(message, target)) return;
 
   const existing = await message.guild.bans.fetch(target.id).catch(() => null);
-  if (existing) return message.reply({ embeds: [errorEmbed(`<@${target.id}> is already banned.`)] });
+  if (existing) return replyErr(message, `<@${target.id}> is already banned.`);
 
   const { durationInput, reason } = parseDurationArgs(resolved.rest);
   let durationMs;
   try {
     durationMs = parseDuration(durationInput);
   } catch (err) {
-    return message.reply({ embeds: [errorEmbed((err instanceof Error ? err.message : String(err)))] });
+    return replyErr(message, (err instanceof Error ? err.message : String(err)));
   }
   if (durationMs && durationMs > MAX_BAN_MS) {
-    return message.reply({ embeds: [errorEmbed(`Maximum ban duration is ${formatDuration(MAX_BAN_MS)}.`)] });
+    return replyErr(message, `Maximum ban duration is ${formatDuration(MAX_BAN_MS)}.`);
   }
 
   const caseRow = createCase({
@@ -344,21 +351,20 @@ async function banCommand(message: GuildMessage, args: string[], client: Client)
     });
   } catch (err) {
     hideCase(caseRow.id);
-    return message.reply({ embeds: [errorEmbed(`Could not ban: ${(err instanceof Error ? err.message : String(err))}`)] });
+    return replyErr(message, `Could not ban: ${(err instanceof Error ? err.message : String(err))}`);
   }
   if (durationMs) scheduleCase(caseRow.id);
   await logCase(message.guild, caseRow, { clientId: client.user?.id ?? '' });
-  await message.reply({
-    embeds: [
-      buildActionEmbed({
-        action: 'ban',
-        target: toUser(target),
-        durationMs,
-        reason,
-        guildName: message.guild.name,
-      }),
-    ],
-  });
+  await replyV2(
+    message,
+    buildActionPayload({
+      action: 'ban',
+      target: toUser(target),
+      durationMs,
+      reason,
+      guildName: message.guild.name,
+    }),
+  );
 }
 
 async function unbanCommand(message: GuildMessage, args: string[], client: Client) {
@@ -366,10 +372,10 @@ async function unbanCommand(message: GuildMessage, args: string[], client: Clien
 
   const userId = (args[0] ?? '').trim();
   if (!/^\d{17,20}$/.test(userId)) {
-    return message.reply({ embeds: [errorEmbed(`Usage: \`${config.prefix}unban <user id> [reason]\``)] });
+    return replyErr(message, `Usage: \`${config.prefix}unban <user id> [reason]\``);
   }
   const existing = await message.guild.bans.fetch(userId).catch(() => null);
-  if (!existing) return message.reply({ embeds: [errorEmbed(`<@${userId}> is not banned.`)] });
+  if (!existing) return replyErr(message, `<@${userId}> is not banned.`);
 
   const reason = args.slice(1).join(' ').trim() || null;
   for (const c of getActiveCases(message.guild.id, userId, 'ban')) cancelCaseTimer(c.id);
@@ -381,7 +387,7 @@ async function unbanCommand(message: GuildMessage, args: string[], client: Clien
       `Unban by ${message.author.tag}${reason ? `: ${reason}` : ''}`.slice(0, 512),
     );
   } catch (err) {
-    return message.reply({ embeds: [errorEmbed(`Could not unban: ${(err instanceof Error ? err.message : String(err))}`)] });
+    return replyErr(message, `Could not unban: ${(err instanceof Error ? err.message : String(err))}`);
   }
 
   const caseRow = createCase({
@@ -392,18 +398,17 @@ async function unbanCommand(message: GuildMessage, args: string[], client: Clien
     reason,
   });
   await logCase(message.guild, caseRow, { clientId: client.user?.id ?? '' });
-  await message.reply({
-    embeds: [
-      buildActionEmbed({ action: 'unban', target: existing.user, reason, guildName: message.guild.name }),
-    ],
-  });
+  await replyV2(
+    message,
+    buildActionPayload({ action: 'unban', target: existing.user, reason, guildName: message.guild.name }),
+  );
 }
 
 async function warnCommand(message: GuildMessage, args: string[], client: Client) {
   if (!ensureModeratorMessage(message, PermissionsBitField.Flags.ManageMessages, 'Manage Messages')) return;
 
   const resolved = await resolveTargetArgs(message.guild, args);
-  if (!resolved) return message.reply({ embeds: [errorEmbed('No member matched that exactly. Mention them, use their user ID, or type their exact username / display name.')] });
+  if (!resolved) return replyErr(message, 'No member matched that exactly. Mention them, use their user ID, or type their exact username / display name.');
   const target = resolved.target;
 
   const reason = resolved.rest.join(' ').trim() || null;
@@ -418,27 +423,29 @@ async function warnCommand(message: GuildMessage, args: string[], client: Client
   await sendPunishmentDm(target, { guild: message.guild, caseRow, clientId: client.user?.id ?? '' });
 
   const activeWarns = countActiveByType(message.guild.id, target.id, 'warn');
-  const embed = buildActionEmbed({
-    action: 'warn',
-    target: toUser(target),
-    reason,
-    guildName: message.guild.name,
-  });
-  embed.addFields({ name: 'Active warnings', value: String(activeWarns), inline: true });
+  const extraLines = [quoteLine('Active warnings', activeWarns)];
 
   try {
     const escalated = await applyWarnEscalation(message.guild, target.id, client);
     if (escalated) {
-      embed.addFields({
-        name: 'Automatic mute',
-        value: `Reached ${escalated.threshold} warning(s) - mute applied (Case #${escalated.caseRow.case_number}).`,
-      });
+      extraLines.push(
+        quoteLine('Automatic mute', `Reached ${escalated.threshold} warning(s) — mute applied (Case #${escalated.caseRow.case_number}).`),
+      );
     }
   } catch (err) {
     console.error('[prefix:warn] Escalation failed:', err);
   }
 
-  await message.reply({ embeds: [embed] });
+  await replyV2(
+    message,
+    buildActionPayload({
+      action: 'warn',
+      target: toUser(target),
+      reason,
+      guildName: message.guild.name,
+      extraLines,
+    }),
+  );
 }
 
 async function historyCommand(message: GuildMessage, args: string[], client: Client) {
@@ -451,7 +458,7 @@ async function historyCommand(message: GuildMessage, args: string[], client: Cli
   let type = 'all';
   if (!args[0]) {
     if (!canSelfView(message.member) && !inMutedCmds) {
-      return message.reply({ embeds: [errorEmbed(selfViewDeniedText(), 'Lookup denied')] });
+      return replyErr(message, selfViewDeniedText(), 'Lookup denied');
     }
     target = message.member;
   } else {
@@ -466,23 +473,23 @@ async function historyCommand(message: GuildMessage, args: string[], client: Cli
       }
     }
     if (!target) {
-      return message.reply({ embeds: [errorEmbed('No member matched that exactly. Mention them, use their user ID, or type their exact username / display name.')] });
+      return replyErr(message, 'No member matched that exactly. Mention them, use their user ID, or type their exact username / display name.');
     }
     if (target.id !== message.author.id) {
       if (!ensureModeratorMessage(message, PermissionsBitField.Flags.ManageMessages, 'Manage Messages')) return;
     } else if (!canSelfView(message.member) && !inMutedCmds) {
-      return message.reply({ embeds: [errorEmbed(selfViewDeniedText(), 'Lookup denied')] });
+      return replyErr(message, selfViewDeniedText(), 'Lookup denied');
     }
   }
 
-  if (!target) return message.reply({ embeds: [errorEmbed('Target is unavailable.')] });
+  if (!target) return replyErr(message, 'Target is unavailable.');
   const user = toUser(target);
   const { total } = listCases({ guildId: message.guild.id, userId: user.id, type, limit: 1 });
-  if (!total) return message.reply({ embeds: [infoEmbed('Punishments', `No records found for ${user.username}.`)] });
+  if (!total) return replyInfo(message, 'Punishments', `No records found for ${user.username}.`);
 
   const totalPages = Math.ceil(total / HISTORY_PAGE_SIZE);
   const render = (page: number) =>
-    buildPunishmentsEmbed({
+    buildPunishmentsPayload({
       user,
       cases: listCases({
         guildId: message.guild.id,
@@ -498,7 +505,7 @@ async function historyCommand(message: GuildMessage, args: string[], client: Cli
       clientId: client.user?.id ?? '',
     });
 
-  const sent = await message.reply({ embeds: [render(0)] });
+  const sent = await replyV2(message, render(0));
   await paginateMessage(sent, { totalPages, render, authorId: message.author.id });
 }
 
@@ -511,10 +518,10 @@ async function caseCommand(message: GuildMessage, args: string[], client: Client
 
     const number = Number.parseInt(args[1] ?? '', 10);
     if (!Number.isInteger(number) || number < 1) {
-      return message.reply({ embeds: [errorEmbed(`Usage: \`${config.prefix}case delete <number> [reason]\``)] });
+      return replyErr(message, `Usage: \`${config.prefix}case delete <number> [reason]\``);
     }
     const caseRow = getCaseByNumber(message.guild.id, number);
-    if (!caseRow || caseRow.hidden) return message.reply({ embeds: [errorEmbed('Case not found.')] });
+    if (!caseRow || caseRow.hidden) return replyErr(message, 'Case not found.');
 
     hideCase(caseRow.id);
     const reason = args.slice(2).join(' ').trim() || null;
@@ -526,7 +533,7 @@ async function caseCommand(message: GuildMessage, args: string[], client: Client
       reason: `Deleted Case #${caseRow.case_number} (${caseRow.type})${reason ? `: ${reason}` : ''}`,
     });
     await logCase(message.guild, noteCase, { clientId: client.user?.id ?? '' });
-    return message.reply({ embeds: [buildCaseEmbed(noteCase, { clientId: client.user?.id ?? '' })] });
+    return replyV2(message, buildCasePayload(noteCase, { clientId: client.user?.id ?? '' }));
   }
 
   // =case <number> / =case view <number> (mirrors /case view)
@@ -534,24 +541,21 @@ async function caseCommand(message: GuildMessage, args: string[], client: Client
 
   const number = Number.parseInt((sub === 'view' ? args[1] : args[0]) ?? '', 10);
   if (!Number.isInteger(number) || number < 1) {
-    return message.reply({ embeds: [errorEmbed(`Usage: \`${config.prefix}case <number>\``)] });
+    return replyErr(message, `Usage: \`${config.prefix}case <number>\``);
   }
   const caseRow = getCaseByNumber(message.guild.id, number);
-  if (!caseRow || caseRow.hidden) return message.reply({ embeds: [errorEmbed('Case not found.')] });
-  await message.reply({ embeds: [buildCaseEmbed(caseRow, { clientId: client.user?.id ?? '' })] });
+  if (!caseRow || caseRow.hidden) return replyErr(message, 'Case not found.');
+  await replyV2(message, buildCasePayload(caseRow, { clientId: client.user?.id ?? '' }));
 }
 
 // =warnings list <user|empty=you> | =warnings clear <user> [reason] (mirrors /warnings)
 async function warningsCommand(message: GuildMessage, args: string[], client: Client) {
   const sub = (args[0] ?? '').toLowerCase();
   if (sub !== 'list' && sub !== 'clear') {
-    return message.reply({
-      embeds: [
-        errorEmbed(
-          `Usage: \`${config.prefix}warnings list <user|empty for you>\` or \`${config.prefix}warnings clear <user> [reason]\``,
-        ),
-      ],
-    });
+    return replyErr(
+      message,
+      `Usage: \`${config.prefix}warnings list <user|empty for you>\` or \`${config.prefix}warnings clear <user> [reason]\``,
+    );
   }
 
   let target;
@@ -559,14 +563,12 @@ async function warningsCommand(message: GuildMessage, args: string[], client: Cl
   if (sub === 'clear') {
     if (!ensureModeratorMessage(message, PermissionsBitField.Flags.ManageMessages, 'Manage Messages')) return;
     if (!args[1]) {
-      return message.reply({
-        embeds: [errorEmbed(`Usage: \`${config.prefix}warnings clear <user> [reason]\``)],
-      });
+      return replyErr(message, `Usage: \`${config.prefix}warnings clear <user> [reason]\``);
     }
   } else if (!args[1]) {
     // No user given: view your own warnings (members included).
     if (!canSelfView(message.member)) {
-      return message.reply({ embeds: [errorEmbed(selfViewDeniedText(), 'Lookup denied')] });
+      return replyErr(message, selfViewDeniedText(), 'Lookup denied');
     }
     target = message.member;
   } else {
@@ -576,17 +578,17 @@ async function warningsCommand(message: GuildMessage, args: string[], client: Cl
   if (sub === 'clear' || args[1]) {
     const resolved = await resolveTargetArgs(message.guild, args.slice(1));
     if (!resolved) {
-      return message.reply({ embeds: [errorEmbed('No member matched that exactly. Mention them, use their user ID, or type their exact username / display name.')] });
+      return replyErr(message, 'No member matched that exactly. Mention them, use their user ID, or type their exact username / display name.');
     }
     target = resolved.target;
     if (sub === 'clear') clearReason = resolved.rest.join(' ').trim() || null;
   }
-  if (!target) return message.reply({ embeds: [errorEmbed('Target is unavailable.')] });
+  if (!target) return replyErr(message, 'Target is unavailable.');
   const user = toUser(target);
 
   if (sub === 'list') {
     const { total } = listCases({ guildId: message.guild.id, userId: user.id, type: 'warn', limit: 1 });
-    if (!total) return message.reply({ embeds: [infoEmbed('Warnings', `${user.username} has no warnings.`)] });
+    if (!total) return replyInfo(message, 'Warnings', `${user.username} has no warnings.`);
 
     const totalPages = Math.ceil(total / WARNINGS_PAGE_SIZE);
     const render = (page: number) => {
@@ -597,19 +599,27 @@ async function warningsCommand(message: GuildMessage, args: string[], client: Cl
         limit: WARNINGS_PAGE_SIZE,
         offset: page * WARNINGS_PAGE_SIZE,
       });
-      const lines = rows.map((r) => {
+      const blocks = rows.map((r) => {
         const status = r.status === 'active' ? 'Active' : 'Cleared';
-        const reason = truncate(r.reason || 'No reason provided', 120);
-        return `**#${r.case_number}** • ${ts(r.created_at, 'R')} • ${status} • by <@${r.moderator_id}>\n> ${reason}`;
+        const reason = truncate(r.reason || 'No reason provided', 150);
+        return [
+          `● **Warning** (\`#${r.case_number}\`)  ·  ${ts(r.created_at, 'R')}`,
+          quoteLine('Status', status),
+          quoteLine('Reason', reason),
+          quoteLine('Staff', `<@${r.moderator_id}>`),
+        ].join('\n');
       });
-      return baseEmbed()
-        .setTitle(`Warnings • ${user.username}`)
-        .setDescription(lines.join('\n\n'))
-        .setFooter({ text: `Page ${page + 1}/${totalPages} • Total: ${total}` })
-        .setTimestamp(Date.now());
+      return buildV2Payload({
+        eyebrow: 'OPUS CLIENT  ·  WARNINGS',
+        title: `Warnings  ·  ${user.username}`,
+        subtitle: `**${total}** record(s)  ·  Page ${page + 1} of ${totalPages}`,
+        thumbnailUrl: user.displayAvatarURL?.({ extension: 'png', size: 128 }) ?? null,
+        blocks,
+        footer: `Page ${page + 1}/${totalPages}  ·  Total: ${total}  ·  ${ts(Date.now(), 'f')}`,
+      });
     };
 
-    const sent = await message.reply({ embeds: [render(0)] });
+    const sent = await replyV2(message, render(0));
     await paginateMessage(sent, { totalPages, render, authorId: message.author.id });
     return;
   }
@@ -617,7 +627,7 @@ async function warningsCommand(message: GuildMessage, args: string[], client: Cl
   // clear
   const activeCount = countActiveByType(message.guild.id, user.id, 'warn');
   if (!activeCount) {
-    return message.reply({ embeds: [infoEmbed('Warnings', `${user.username} has no active warnings.`)] });
+    return replyInfo(message, 'Warnings', `${user.username} has no active warnings.`);
   }
 
   setActiveCasesStatus(message.guild.id, user.id, 'warn', 'removed');
@@ -629,7 +639,7 @@ async function warningsCommand(message: GuildMessage, args: string[], client: Cl
     reason: `Cleared ${activeCount} active warning(s)${clearReason ? `: ${clearReason}` : ''}`,
   });
   await logCase(message.guild, caseRow, { clientId: client.user?.id ?? '' });
-  await message.reply({ embeds: [buildCaseEmbed(caseRow, { clientId: client.user?.id ?? '' })] });
+  await replyV2(message, buildCasePayload(caseRow, { clientId: client.user?.id ?? '' }));
 }
 
 // ---------- Ticket commands (rename / close / add / remove) ----------
@@ -651,7 +661,7 @@ async function resolveTicketTarget(guild: Guild, input: string): Promise<Resolve
 const ticketGuard = (message: GuildMessage, { staffOnly = false }: { staffOnly?: boolean } = {}) => {
   const ticket = getTicketForChannel(message.guild.id, message.channelId);
   if (!ticket) {
-    message.reply({ embeds: [errorEmbed('This channel is not an open ticket.')] });
+    replyErr(message, 'This channel is not an open ticket.');
     return null;
   }
   const allowed = staffOnly ? isTicketStaff(message.member) : canManageTicket(ticket, message.member);
@@ -659,7 +669,7 @@ const ticketGuard = (message: GuildMessage, { staffOnly = false }: { staffOnly?:
     const text = staffOnly
       ? 'Only ticket staff can do that in this ticket.'
       : 'Only the ticket owner or staff can do that in this ticket.';
-    message.reply({ embeds: [errorEmbed(text)] });
+    replyErr(message, text);
     return null;
   }
   return ticket;
@@ -671,11 +681,11 @@ async function renameCommand(message: GuildMessage, args: string[]) {
   if (!ticket || !message.member) return;
 
   const name = args.join(' ').trim();
-  if (!name) return message.reply({ embeds: [errorEmbed('Usage: `rename <new name>`')] });
+  if (!name) return replyErr(message, 'Usage: `rename <new name>`');
 
   const result = await renameTicket(message.guild, ticket, name, message.member);
-  if (result?.error) return message.reply({ embeds: [errorEmbed(result.error)] });
-  return message.reply({ embeds: [successEmbed('Ticket renamed.', 'Ticket')] });
+  if (result?.error) return replyErr(message, result.error);
+  return replyOk(message, 'Ticket renamed.', 'Ticket');
 }
 
 // =close [note]
@@ -685,10 +695,8 @@ async function closeTicketCommand(message: GuildMessage, args: string[], client:
 
   const note = args.join(' ').trim() || null;
   const result = await closeTicket(message.guild, ticket, message.member, note, client);
-  if (result?.error) return message.reply({ embeds: [errorEmbed(result.error)] });
-  return message.reply({
-    embeds: [successEmbed('Ticket closed. The channel has been deleted - the transcript went to the ticket log.', 'Ticket')],
-  });
+  if (result?.error) return replyErr(message, result.error);
+  return replyOk(message, 'Ticket closed. The channel has been deleted — the transcript went to the ticket log.', 'Ticket');
 }
 
 // =add <@user|@role> (staff only)
@@ -697,18 +705,18 @@ async function addTicketCommand(message: GuildMessage, args: string[]) {
   if (!ticket || !message.member) return;
 
   const target = await resolveTicketTarget(message.guild, args[0]);
-  if (!target) return message.reply({ embeds: [errorEmbed('Usage: `add <@user|@role>`')] });
+  if (!target) return replyErr(message, 'Usage: `add <@user|@role>`');
   if ('bot' in target && target.bot) {
-    return message.reply({ embeds: [errorEmbed('Bot accounts cannot be added to tickets.')] });
+    return replyErr(message, 'Bot accounts cannot be added to tickets.');
   }
   // Never add a role while a user mention was intended, and never add the @everyone-ish roles.
   if ('members' in target && target.id === message.guild.roles.everyone.id) {
-    return message.reply({ embeds: [errorEmbed('Use a specific role - @everyone cannot be added.')] });
+    return replyErr(message, 'Use a specific role - @everyone cannot be added.');
   }
 
   const result = await addToTicket(message.guild, ticket, target, message.member);
-  if (result?.error) return message.reply({ embeds: [errorEmbed(result.error)] });
-  return message.reply({ embeds: [successEmbed('Access granted.', 'Ticket')] });
+  if (result?.error) return replyErr(message, result.error);
+  return replyOk(message, 'Access granted.', 'Ticket');
 }
 
 // =remove <@user|@role> (staff only)
@@ -717,14 +725,14 @@ async function removeTicketCommand(message: GuildMessage, args: string[]) {
   if (!ticket || !message.member) return;
 
   const target = await resolveTicketTarget(message.guild, args[0]);
-  if (!target) return message.reply({ embeds: [errorEmbed('Usage: `remove <@user|@role>`')] });
+  if (!target) return replyErr(message, 'Usage: `remove <@user|@role>`');
   if (target.id === ticket.owner_id) {
-    return message.reply({ embeds: [errorEmbed('The ticket owner cannot be removed from their own ticket.')] });
+    return replyErr(message, 'The ticket owner cannot be removed from their own ticket.');
   }
 
   const result = await removeFromTicket(message.guild, ticket, target, message.member);
-  if (result?.error) return message.reply({ embeds: [errorEmbed(result.error)] });
-  return message.reply({ embeds: [successEmbed('Access revoked.', 'Ticket')] });
+  if (result?.error) return replyErr(message, result.error);
+  return replyOk(message, 'Access revoked.', 'Ticket');
 }
 
 // ---------- Role / self-role / ticket-staff / restart commands ----------
@@ -733,26 +741,26 @@ async function removeTicketCommand(message: GuildMessage, args: string[]) {
 async function addroleCommand(message: GuildMessage, args: string[]) {
   if (!ensureModeratorMessage(message, PermissionsBitField.Flags.ManageRoles, 'Manage Roles')) return;
   if (!message.guild.members.me?.permissions.has(PermissionsBitField.Flags.ManageRoles)) {
-    return message.reply({ embeds: [errorEmbed('The bot is missing the **Manage Roles** permission.')] });
+    return replyErr(message, 'The bot is missing the **Manage Roles** permission.');
   }
 
   const resolved = await resolveTargetArgs(message.guild, args);
-  if (!resolved) return message.reply({ embeds: [errorEmbed('No member matched that exactly. Mention them, use their user ID, or type their exact username / display name.')] });
+  if (!resolved) return replyErr(message, 'No member matched that exactly. Mention them, use their user ID, or type their exact username / display name.');
   const target = resolved.target;
-  if (!isMember(target)) return message.reply({ embeds: [errorEmbed('That user is not in this server.')] });
+  if (!isMember(target)) return replyErr(message, 'That user is not in this server.');
   if (!canModerateMemberMessage(message, target)) return;
 
   const role = await resolveRole(message.guild, resolved.rest[0]);
   const roleError = roleAssignabilityError(message.guild, role);
-  if (roleError) return message.reply({ embeds: [errorEmbed(roleError)] });
-  if (!role) return message.reply({ embeds: [errorEmbed('Role not found.')] });
+  if (roleError) return replyErr(message, roleError);
+  if (!role) return replyErr(message, 'Role not found.');
 
   // Hierarchy for the caller: only administrators may manage roles at or above their own.
   if (!isAdministrator(message.member) && role.position >= (message.member?.roles.highest.position ?? Number.POSITIVE_INFINITY)) {
-    return message.reply({ embeds: [errorEmbed(`The **${role.name}** role is at or above your highest role.`)] });
+    return replyErr(message, `The **${role.name}** role is at or above your highest role.`);
   }
   if (target.roles.cache.has(role.id)) {
-    return message.reply({ embeds: [errorEmbed(`<@${target.id}> already has the **${role.name}** role.`)] });
+    return replyErr(message, `<@${target.id}> already has the **${role.name}** role.`);
   }
 
   const reason = resolved.rest.slice(1).join(' ').trim() || null;
@@ -760,44 +768,53 @@ async function addroleCommand(message: GuildMessage, args: string[]) {
     await target.roles.add(role, `${reason || 'Role added'} (by ${message.author.tag})`.slice(0, 512));
   } catch (err) {
     console.error('[prefix:addrole]', err);
-    return message.reply({ embeds: [errorEmbed(`Could not add the role: ${(err instanceof Error ? err.message : String(err))}`)] });
+    return replyErr(message, `Could not add the role: ${(err instanceof Error ? err.message : String(err))}`);
   }
 
-  const embed = buildActionEmbed({
+  const logEmbed = buildActionEmbed({
     action: 'addrole',
     target: toUser(target),
     roleId: role.id,
     reason,
     guildName: message.guild.name,
   });
-  await sendModLog(message.guild, embed);
-  await message.reply({ embeds: [embed] });
+  await sendModLog(message.guild, logEmbed);
+  await replyV2(
+    message,
+    buildActionPayload({
+      action: 'addrole',
+      target: toUser(target),
+      roleId: role.id,
+      reason,
+      guildName: message.guild.name,
+    }),
+  );
 }
 
 // =removerole <@user|user id> <@role|role id> [reason...] (mirrors /removerole)
 async function removeroleCommand(message: GuildMessage, args: string[]) {
   if (!ensureModeratorMessage(message, PermissionsBitField.Flags.ManageRoles, 'Manage Roles')) return;
   if (!message.guild.members.me?.permissions.has(PermissionsBitField.Flags.ManageRoles)) {
-    return message.reply({ embeds: [errorEmbed('The bot is missing the **Manage Roles** permission.')] });
+    return replyErr(message, 'The bot is missing the **Manage Roles** permission.');
   }
 
   const resolved = await resolveTargetArgs(message.guild, args);
-  if (!resolved) return message.reply({ embeds: [errorEmbed('No member matched that exactly. Mention them, use their user ID, or type their exact username / display name.')] });
+  if (!resolved) return replyErr(message, 'No member matched that exactly. Mention them, use their user ID, or type their exact username / display name.');
   const target = resolved.target;
-  if (!isMember(target)) return message.reply({ embeds: [errorEmbed('That user is not in this server.')] });
+  if (!isMember(target)) return replyErr(message, 'That user is not in this server.');
   if (!canModerateMemberMessage(message, target)) return;
 
   const role = await resolveRole(message.guild, resolved.rest[0]);
   const roleError = roleAssignabilityError(message.guild, role);
-  if (roleError) return message.reply({ embeds: [errorEmbed(roleError)] });
-  if (!role) return message.reply({ embeds: [errorEmbed('Role not found.')] });
+  if (roleError) return replyErr(message, roleError);
+  if (!role) return replyErr(message, 'Role not found.');
 
   // Hierarchy for the caller: only administrators may manage roles at or above their own.
   if (!isAdministrator(message.member) && role.position >= (message.member?.roles.highest.position ?? Number.POSITIVE_INFINITY)) {
-    return message.reply({ embeds: [errorEmbed(`The **${role.name}** role is at or above your highest role.`)] });
+    return replyErr(message, `The **${role.name}** role is at or above your highest role.`);
   }
   if (!target.roles.cache.has(role.id)) {
-    return message.reply({ embeds: [errorEmbed(`<@${target.id}> does not have the **${role.name}** role.`)] });
+    return replyErr(message, `<@${target.id}> does not have the **${role.name}** role.`);
   }
 
   const reason = resolved.rest.slice(1).join(' ').trim() || null;
@@ -805,18 +822,27 @@ async function removeroleCommand(message: GuildMessage, args: string[]) {
     await target.roles.remove(role, `${reason || 'Role removed'} (by ${message.author.tag})`.slice(0, 512));
   } catch (err) {
     console.error('[prefix:removerole]', err);
-    return message.reply({ embeds: [errorEmbed(`Could not remove the role: ${(err instanceof Error ? err.message : String(err))}`)] });
+    return replyErr(message, `Could not remove the role: ${(err instanceof Error ? err.message : String(err))}`);
   }
 
-  const embed = buildActionEmbed({
+  const logEmbed = buildActionEmbed({
     action: 'removerole',
     target: toUser(target),
     roleId: role.id,
     reason,
     guildName: message.guild.name,
   });
-  await sendModLog(message.guild, embed);
-  await message.reply({ embeds: [embed] });
+  await sendModLog(message.guild, logEmbed);
+  await replyV2(
+    message,
+    buildActionPayload({
+      action: 'removerole',
+      target: toUser(target),
+      roleId: role.id,
+      reason,
+      guildName: message.guild.name,
+    }),
+  );
 }
 
 // =addselfrole <@role|role id> [label...] (mirrors /addselfrole)
@@ -825,27 +851,24 @@ async function addselfroleCommand(message: GuildMessage, args: string[]) {
 
   const role = await resolveRole(message.guild, args[0]);
   const roleError = roleAssignabilityError(message.guild, role);
-  if (roleError) return message.reply({ embeds: [errorEmbed(roleError)] });
-  if (!role) return message.reply({ embeds: [errorEmbed('Role not found.')] });
+  if (roleError) return replyErr(message, roleError);
+  if (!role) return replyErr(message, 'Role not found.');
 
   const result = addSelfRoleEntry(role, { label: args.slice(1).join(' ').trim() || undefined });
-  if (result?.error) return message.reply({ embeds: [errorEmbed(result.error)] });
+  if (result?.error) return replyErr(message, result.error);
 
   // The channel may not exist yet (panel not installed) - refresh is a no-op then.
   const panel = await refreshSelfRolesPanelMessage(message.client).catch(() => null);
   const note = panel
-    ? `The panel in <#${config.selfRoles.channelId}> was refreshed - it now shows **${result.entries}** role(s).`
+    ? `**Panel:** Refreshed in <#${config.selfRoles.channelId}> (**${result.entries}** role(s))`
     : isSelfRolesEnabled()
-      ? 'The panel could not be refreshed automatically - run `install` to post it.'
-      : 'The panel is not posted yet - running `install` creates the self-role channel and posts it.';
-  return message.reply({
-    embeds: [
-      successEmbed(
-        `Added **${role.name}** to the self-role panel (**${result.entries}** role(s) total).\n${note}`,
-        'Self role added',
-      ),
-    ],
-  });
+      ? '**Panel:** Could not refresh automatically — run `install` to post it.'
+      : '**Panel:** Not posted yet — run `install` to create the self-role channel and post it.';
+  return replyOk(
+    message,
+    `Added **${role.name}** to the self-role panel (**${result.entries}** total).\n${note}`,
+    'Self role added',
+  );
 }
 
 // =removeselfrole <@role|role id> (mirrors /removeselfrole). Raw ids work too, so
@@ -856,28 +879,25 @@ async function removeselfroleCommand(message: GuildMessage, args: string[]) {
   const raw = String(args[0] ?? '').trim();
   const roleId = raw.match(/^<@&(\d{17,20})>$/)?.[1] ?? (/^\d{17,20}$/.test(raw) ? raw : null);
   if (!roleId) {
-    return message.reply({ embeds: [errorEmbed(`Usage: \`${config.prefix}removeselfrole <@role|role id>\``)] });
+    return replyErr(message, `Usage: \`${config.prefix}removeselfrole <@role|role id>\``);
   }
 
   const result = removeSelfRoleEntry(roleId, message.guild);
-  if (result?.error) return message.reply({ embeds: [errorEmbed(result.error)] });
+  if (result?.error) return replyErr(message, result.error);
 
   // The channel may not exist yet (panel not installed) - refresh is a no-op then.
   const panel = await refreshSelfRolesPanelMessage(message.client).catch(() => null);
   const label = result.name ?? `<@&${roleId}>`;
   const note = panel
-    ? `The panel in <#${config.selfRoles.channelId}> was refreshed - **${result.entries}** role(s) remain.`
+    ? `**Panel:** Refreshed in <#${config.selfRoles.channelId}> (**${result.entries}** role(s) remaining)`
     : isSelfRolesEnabled()
-      ? 'The panel could not be refreshed automatically - run `install` to post it.'
-      : 'The panel is not posted yet - running `install` posts it with the configured roles.';
-  return message.reply({
-    embeds: [
-      successEmbed(
-        `Removed **${label}** from the self-role panel (**${result.entries}** role(s) remaining).\n${note}`,
-        'Self role removed',
-      ),
-    ],
-  });
+      ? '**Panel:** Could not refresh automatically — run `install` to post it.'
+      : '**Panel:** Not posted yet — run `install` to post it with the configured roles.';
+  return replyOk(
+    message,
+    `Removed **${label}** from the self-role panel (**${result.entries}** remaining).\n${note}`,
+    'Self role removed',
+  );
 }
 
 // =ticketroleadd <@role|role id> - permanently grant a role access to every ticket
@@ -887,8 +907,8 @@ async function ticketroleaddCommand(message: GuildMessage, args: string[]) {
 
   const role = await resolveRole(message.guild, args[0]);
   const roleError = roleAssignabilityError(message.guild, role);
-  if (roleError) return message.reply({ embeds: [errorEmbed(roleError)] });
-  if (!role) return message.reply({ embeds: [errorEmbed('Role not found.')] });
+  if (roleError) return replyErr(message, roleError);
+  if (!role) return replyErr(message, 'Role not found.');
 
   const result = await addTicketStaffRole(
     message.guild,
@@ -898,16 +918,16 @@ async function ticketroleaddCommand(message: GuildMessage, args: string[]) {
     console.error('[prefix:ticketroleadd]', err);
     return { error: `Could not update the ticket staff roles: ${(err instanceof Error ? err.message : String(err))}` };
   });
-  if (result?.error) return message.reply({ embeds: [errorEmbed(result.error)] });
-  if (!('stats' in result) || !result.stats) return message.reply({ embeds: [errorEmbed('Ticket staff update did not return results.')] });
+  if (result?.error) return replyErr(message, result.error);
+  if (!('stats' in result) || !result.stats) return replyErr(message, 'Ticket staff update did not return results.');
 
   const lines = [
     `<@&${role.id}> can now view and manage every **open and future** ticket.`,
-    `Ticket staff roles: ${ticketStaffRoleIds().map((id) => `<@&${id}>`).join(', ') || '(none)'}` +
+    `**Staff roles:** ${ticketStaffRoleIds().map((id) => `<@&${id}>`).join(', ') || '(none)'}` +
       (config.modRoleId ? ` + <@&${config.modRoleId}> (mod)` : ''),
     result.stats.ok
-      ? `Access re-applied to **${result.stats.ok}** open ticket(s)${result.stats.failed ? `, **${result.stats.failed}** failed` : ''}.`
-      : 'No open tickets to update - new tickets get the allow when they are created.',
+      ? `**Open tickets:** Re-applied to **${result.stats.ok}** ticket(s)${result.stats.failed ? `, **${result.stats.failed}** failed` : ''}`
+      : '**Open tickets:** None to update — new tickets receive access on creation.',
     `Remove it again with \`${config.prefix}ticketroleremove\`.`,
   ];
 
@@ -918,7 +938,7 @@ async function ticketroleaddCommand(message: GuildMessage, args: string[]) {
       .setDescription(`**Added:** <@&${role.id}>\n**By:** <@${message.author.id}>`)
       .setTimestamp(Date.now()),
   );
-  return message.reply({ embeds: [successEmbed(lines.join('\n'), 'Ticket staff updated')] });
+  return replyOk(message, lines.join('\n'), 'Ticket staff updated');
 }
 
 // =ticketroleremove <@role|role id> - remove a permanent ticket-staff role
@@ -927,8 +947,8 @@ async function ticketroleremoveCommand(message: GuildMessage, args: string[]) {
 
   const role = await resolveRole(message.guild, args[0]);
   const roleError = roleAssignabilityError(message.guild, role);
-  if (roleError) return message.reply({ embeds: [errorEmbed(roleError)] });
-  if (!role) return message.reply({ embeds: [errorEmbed('Role not found.')] });
+  if (roleError) return replyErr(message, roleError);
+  if (!role) return replyErr(message, 'Role not found.');
 
   const result = await removeTicketStaffRole(
     message.guild,
@@ -938,8 +958,8 @@ async function ticketroleremoveCommand(message: GuildMessage, args: string[]) {
     console.error('[prefix:ticketroleremove]', err);
     return { error: `Could not update the ticket staff roles: ${(err instanceof Error ? err.message : String(err))}` };
   });
-  if (result?.error) return message.reply({ embeds: [errorEmbed(result.error)] });
-  if (!('revoked' in result)) return message.reply({ embeds: [errorEmbed('Ticket staff update did not return results.')] });
+  if (result?.error) return replyErr(message, result.error);
+  if (!('revoked' in result)) return replyErr(message, 'Ticket staff update did not return results.');
 
   const remaining = ticketStaffRoleIds();
   const lines = [];
@@ -947,8 +967,8 @@ async function ticketroleremoveCommand(message: GuildMessage, args: string[]) {
     lines.push(`<@&${role.id}> no longer manages tickets.`);
     lines.push(
       result.ok
-        ? `Access revoked on **${result.ok}** open ticket(s)${result.failed ? `, ${result.failed} failed` : ''}.`
-        : 'No open tickets needed an update.',
+        ? `**Open tickets:** Revoked on **${result.ok}** ticket(s)${result.failed ? `, ${result.failed} failed` : ''}`
+        : '**Open tickets:** None needed an update.',
     );
   } else {
     // The role is still the legacy staff role or the mod role - only the config
@@ -957,8 +977,8 @@ async function ticketroleremoveCommand(message: GuildMessage, args: string[]) {
   }
   lines.push(
     remaining.length
-      ? `Extensible staff list now: ${remaining.map((id) => `<@&${id}>`).join(', ')}.`
-      : 'The extensible staff list is now empty.',
+      ? `**Extensible staff:** ${remaining.map((id) => `<@&${id}>`).join(', ')}`
+      : '**Extensible staff:** Empty',
   );
 
   await sendModLog(
@@ -968,20 +988,17 @@ async function ticketroleremoveCommand(message: GuildMessage, args: string[]) {
       .setDescription(`**Removed:** <@&${role.id}>\n**By:** <@${message.author.id}>`)
       .setTimestamp(Date.now()),
   );
-  return message.reply({ embeds: [successEmbed(lines.join('\n'), 'Ticket staff updated')] });
+  return replyOk(message, lines.join('\n'), 'Ticket staff updated');
 }
 
 // =restart - reboot the bot; the new instance auto-runs the full setup.
 async function restartCommand(message: GuildMessage) {
   if (!ensureModeratorMessage(message, PermissionsBitField.Flags.ManageGuild, 'Manage Server')) return;
-  await message.reply({
-    embeds: [
-      successEmbed(
-        'Restarting... The bot boots back on its own within a few seconds and automatically re-runs the full setup. No action is needed.',
-        'Restart',
-      ),
-    ],
-  });
+  await replyOk(
+    message,
+    'Restarting... The bot boots back on its own within a few seconds and automatically re-runs the full setup. No action is needed.',
+    'Restart',
+  );
   // Give Discord a moment to deliver the reply before the process exits.
   setTimeout(() => {
     restartProcess({ reason: `restart by ${message.author.tag}` });
@@ -993,12 +1010,10 @@ async function restartCommand(message: GuildMessage) {
 async function purgeCommand(message: GuildMessage, args: string[]) {
   if (!ensureModeratorMessage(message, PermissionsBitField.Flags.ManageMessages, 'Manage Messages')) return;
   if (!message.guild.members.me?.permissionsIn(message.channel).has(PermissionsBitField.Flags.ManageMessages)) {
-    return message.reply({ embeds: [errorEmbed('The bot is missing the **Manage Messages** permission in this channel.')] });
+    return replyErr(message, 'The bot is missing the **Manage Messages** permission in this channel.');
   }
   if (isPurgeBlockedChannel(message.channelId)) {
-    return message.reply({
-      embeds: [errorEmbed('The do-not-type trap channel keeps its messages as evidence - purge is disabled here.')],
-    });
+    return replyErr(message, 'The do-not-type trap channel keeps its messages as evidence - purge is disabled here.');
   }
 
   // Plain amount mode (=purge 50) vs user mode (=purge <@user|user id|name> 50). The
@@ -1009,29 +1024,24 @@ async function purgeCommand(message: GuildMessage, args: string[]) {
   if (args.length > 1) {
     const target = await resolveTarget(message.guild, args.slice(0, -1).join(' '));
     if (!target) {
-      return message.reply({
-        embeds: [
-          errorEmbed(
-            `Usage: \`${config.prefix}purge <amount>\` or \`${config.prefix}purge <@user|user id|exact name> <amount>\``,
-          ),
-        ],
-      });
+      return replyErr(
+        message,
+        `Usage: \`${config.prefix}purge <amount>\` or \`${config.prefix}purge <@user|user id|exact name> <amount>\``,
+      );
     }
     targetUserId = target.id;
   }
 
   const amount = Number.parseInt(amountInput, 10);
   if (!Number.isInteger(amount) || amount < 1 || amount > 1000) {
-    return message.reply({
-      embeds: [errorEmbed(`The amount must be between 1 and 1000 - e.g. \`${config.prefix}purge 50\`.`)],
-    });
+    return replyErr(message, `The amount must be between 1 and 1000 - e.g. \`${config.prefix}purge 50\`.`);
   }
 
   const result = await purgeMessages(message.channel as Parameters<typeof purgeMessages>[0], { amount, targetUserId }).catch((err) => {
     console.error('[prefix:purge]', err);
     return null;
   });
-  if (!result) return message.reply({ embeds: [errorEmbed('Could not purge - try again in a moment.')] });
+  if (!result) return replyErr(message, 'Could not purge - try again in a moment.');
 
   await sendModLog(
     message.guild,
@@ -1042,55 +1052,54 @@ async function purgeCommand(message: GuildMessage, args: string[]) {
       deleted: result.deleted,
     }),
   );
-  return message.reply({ embeds: [successEmbed(describePurge(result, { targetUserId }), 'Purge')] });
+  return replyOk(message, describePurge(result, { targetUserId }), 'Purge');
 }
 
 // =setup (mirrors /setup)
 async function setupCommand(message: GuildMessage) {
   if (!ensureModeratorMessage(message, PermissionsBitField.Flags.ManageGuild, 'Manage Server')) return;
   if (!message.guild.members.me?.permissions.has(PermissionsBitField.Flags.ManageRoles)) {
-    return message.reply({ embeds: [errorEmbed('The bot is missing the **Manage Roles** permission.')] });
+    return replyErr(message, 'The bot is missing the **Manage Roles** permission.');
   }
 
   const role = await ensureMuteRole(message.guild, { reason: `Setup by ${message.author.id}` });
-  if (!role) return message.reply({ embeds: [errorEmbed('Muted role is unavailable.')] });
+  if (!role) return replyErr(message, 'Muted role is unavailable.');
   const { ok, failed } = await applyMuteOverwritesAll(message.guild, role);
 
   const lines = [
-    `Muted role: <@&${role.id}>`,
-    `Applied restrictions to **${ok}** channel(s)${failed ? ` (${failed} failed)` : ''}.`,
+    'Restrictions synchronized across channels.',
+    `**Muted role:** <@&${role.id}>`,
+    `**Channels updated:** **${ok}**${failed ? ` (${failed} failed)` : ''}`,
     config.modLogChannelId
-      ? `Mod log channel: <#${config.modLogChannelId}>`
-      : 'Mod log channel: not set - add `modLogChannelId` to config.json',
-    '',
+      ? `**Mod log channel:** <#${config.modLogChannelId}>`
+      : '**Mod log channel:** Not set (add `modLogChannelId` to `config.json`)',
     'New channels are automatically restricted. If the Muted role is deleted, the bot recreates it on the next mute.',
   ];
   if (failed) {
-    lines.push('Some channels failed: make sure the bot has **Manage Roles** and its role is above the Muted role.');
+    lines.push('Some channels failed — make sure the bot has **Manage Roles** and its role is above the Muted role.');
   }
-  await message.reply({ embeds: [successEmbed(lines.join('\n'), 'Setup complete')] });
+  await replyOk(message, lines.join('\n'), 'Setup complete');
 }
 
 // =install (mirrors /install)
 async function installCommand(message: GuildMessage, args: string[], client: Client) {
   if (!ensureModeratorMessage(message, PermissionsBitField.Flags.ManageGuild, 'Manage Server')) return;
   if (!message.guild.members.me?.permissions.has(PermissionsBitField.Flags.ManageRoles)) {
-    return message.reply({ embeds: [errorEmbed('The bot is missing the **Manage Roles** permission.')] });
+    return replyErr(message, 'The bot is missing the **Manage Roles** permission.');
   }
 
   const results = await runInstall(client, message.guild);
   const pending = results.filter((r) => INSTALL_DELAYING_STATUSES.has(r.status)).length;
-  await message.reply({
-    embeds: [
-      buildSetupSummaryEmbed(results, {
-        title: 'Install',
-        description: pending
-          ? 'Setup finished with open items - check the entries below.'
-          : 'Setup complete. The setup messages were posted/refreshed in the configured channels.',
-        report: true,
-      }),
-    ],
-  });
+  await replyV2(
+    message,
+    buildSetupSummaryPayload(results, {
+      title: 'Install',
+      description: pending
+        ? 'Setup finished with open items — review the entries below.'
+        : 'Setup panels were posted or refreshed in the configured channels.',
+      report: true,
+    }),
+  );
 }
 
 // =uninstall (mirrors /uninstall)
@@ -1098,45 +1107,51 @@ async function uninstallCommand(message: GuildMessage, args: string[], client: C
   if (!ensureModeratorMessage(message, PermissionsBitField.Flags.ManageGuild, 'Manage Server')) return;
 
   const results = await runUninstall(client, message.guild);
-  await message.reply({
-    embeds: [
-      buildSetupSummaryEmbed(results, {
-        title: 'Uninstall',
-        description: `Setup messages were removed. Run \`${config.prefix}install\` to post them again.`,
-      }),
-    ],
-  });
+  await replyV2(
+    message,
+    buildSetupSummaryPayload(results, {
+      title: 'Uninstall',
+      description: `Setup messages were removed. Run \`${config.prefix}install\` to post them again.`,
+    }),
+  );
 }
 
 function helpCommand(message: GuildMessage) {
   const p = config.prefix;
-  const lines = [
-    `**\`${p}mute\` <user> [duration] [reason]** - mute a member (duration: 5m, 3d, perm)`,
-    `**\`${p}unmute\` <user> [reason]** - remove the mute`,
-    `**\`${p}kick\` <user> [reason]** - kick a member`,
-    `**\`${p}ban\` <user> [duration] [reason]** - ban a member (duration optional)`,
-    `**\`${p}unban\` <user id> [reason]** - remove a ban`,
-    `**\`${p}warn\` <user> [reason]** - warn a member`,
-    `**\`${p}warnings list\` [user | empty = you]** | **\`${p}warnings clear\` <user> [reason]** - view / clear warnings`,
-    `**\`${p}puns\` | \`${p}h\` | \`${p}history\` | \`${p}punishments\` [user] [type]** - punishment history (empty user = your own)`,
-    `**\`${p}case\` <number>** | **\`${p}case delete\` <number> [reason]** - view / hide a case`,
-    `**\`${p}setup\`** - create the Muted role + apply channel restrictions`,
-    `**\`${p}install\`** - full setup check (roles, channels, setup messages)`,
-    `**\`${p}uninstall\`** - delete the setup messages`,
-    `**\`${p}rename\` <new name>** - rename this ticket (in ticket channels)`,
-    `**\`${p}close\` [note]** - close this ticket (channel is removed)`,
-    `**\`${p}add\` <@user|@role>** - grant ticket access`,
-    `**\`${p}remove\` <@user|@role>** - revoke ticket access`,
-    `**\`${p}addrole\` <user> <@role|role id> [reason]** - give a member a role`,
-    `**\`${p}removerole\` <user> <@role|role id> [reason]** - remove a role from a member`,
-    `**\`${p}addselfrole\` <@role|role id> [label]** - add a role to the self-role panel`,
-    `**\`${p}removeselfrole\` <@role|role id>** - remove a role from the self-role panel`,
-    `**\`${p}ticketroleadd\` <@role|role id>** - permanently grant a role access to all tickets`,
-    `**\`${p}ticketroleremove\` <@role|role id>** - revoke that permanent ticket-staff access`,
-    `**\`${p}purge\` [user] <amount>** - remove recent messages in this channel (optionally one user's only)`,
-    `**\`${p}restart\`** - restart the bot and auto-run the full setup`,
+  const blocks = [
+    [
+      '**Moderation**',
+      `> \`${p}mute\` <user> [duration] [reason]  ·  \`${p}unmute\` <user> [reason]`,
+      `> \`${p}kick\` <user> [reason]  ·  \`${p}ban\` <user> [duration] [reason]  ·  \`${p}unban\` <id> [reason]`,
+      `> \`${p}warn\` <user> [reason]  ·  \`${p}warnings list|clear\``,
+      `> \`${p}puns\` / \`${p}h\` / \`${p}history\` [user] [type]  ·  \`${p}case\` <num> | \`delete\` <num>`,
+    ].join('\n'),
+    [
+      '**Tickets**',
+      `> \`${p}rename\` <name>  ·  \`${p}close\` [note]`,
+      `> \`${p}add\` <@user|@role>  ·  \`${p}remove\` <@user|@role>`,
+    ].join('\n'),
+    [
+      '**Roles & Panels**',
+      `> \`${p}addrole\` / \`${p}removerole\` <user> <role> [reason]`,
+      `> \`${p}addselfrole\` / \`${p}removeselfrole\` <role> [label]`,
+      `> \`${p}ticketroleadd\` / \`${p}ticketroleremove\` <role>`,
+    ].join('\n'),
+    [
+      '**System**',
+      `> \`${p}setup\`  ·  \`${p}install\`  ·  \`${p}uninstall\`  ·  \`${p}purge\` [user] <amount>  ·  \`${p}restart\``,
+    ].join('\n'),
   ];
-  return message.reply({ embeds: [infoEmbed('Prefix commands', lines.join('\n'))] });
+  return replyV2(
+    message,
+    buildV2Payload({
+      eyebrow: 'OPUS CLIENT  ·  PREFIX COMMANDS',
+      title: 'Prefix Command Reference',
+      subtitle: `Prefix: \`${p}\``,
+      blocks,
+      footer: 'Opus System  ·  Slash commands remain primary',
+    }),
+  );
 }
 
 const HANDLERS = {
@@ -1179,6 +1194,6 @@ export async function handlePrefixCommand(message: GuildMessage, client: Client)
     await (HANDLERS[command as keyof typeof HANDLERS] as (message: GuildMessage, args: string[], client: Client) => Promise<unknown>)(message, args, client);
   } catch (err) {
     console.error(`[prefix:${command}]`, err);
-    await message.reply({ embeds: [errorEmbed('Something went wrong while running this command.')] }).catch(() => {});
+    await replyErr(message, 'Something went wrong while running this command.').catch(() => {});
   }
 }

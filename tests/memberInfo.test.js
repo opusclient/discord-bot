@@ -85,23 +85,24 @@ test('history records successful promote and demote with event IDs and reasons',
   assert.equal(getTeamRoleHistory(config.guildId, '123456789012345679').total, 0);
 });
 
-test('member profile displays avatar, join date, positions and real history', () => {
+test('member profile displays avatar, join date, positions and real history in Components V2', () => {
   const history = getTeamRoleHistory(config.guildId, userId);
-  const embed = buildMemberProfile({ member: profileMember, guild, history }).toJSON();
-  assert.match(embed.author.name, /Test Developer/);
-  assert.match(embed.thumbnail.url, /demo.png/);
-  assert.match(embed.description, /test.*developer/);
-  const joined = embed.fields.find(field => field.name === 'Joined Opus Client');
-  assert.match(joined.value, /<t:\d+:F>/);
-  assert.ok(embed.fields.some(field => field.name === 'Current Positions' && field.value.includes('Moderator') === false && field.value.includes(firstRole.id)));
-  assert.ok(embed.fields.some(field => field.name === 'Discord Account Created'));
-  assert.ok(embed.fields.some(field => field.name === 'Role History' && field.value.includes('2')));
-  assert.ok(embed.fields.some(field => field.name.includes('Promotion')));
-  assert.ok(embed.fields.some(field => field.name.includes('Demotion')));
-  assert.doesNotMatch(JSON.stringify(embed), /Internal promotion/);
-  const privateEmbed = buildMemberProfile({ member: profileMember, guild, history, showReasons: true }).toJSON();
-  assert.match(JSON.stringify(privateEmbed), /Internal promotion/);
-  assert.ok(privateEmbed.fields.every(field => field.value.length <= 1024));
+  const payload = buildMemberProfile({ member: profileMember, guild, history });
+  assert.equal(payload.flags, MessageFlags.IsComponentsV2);
+  assert.equal(payload.embeds, undefined);
+  const serialized = JSON.stringify(payload.components[0].toJSON());
+  assert.match(serialized, /Test Developer/);
+  assert.match(serialized, /demo\.png/);
+  assert.match(serialized, /test.*developer/);
+  assert.match(serialized, /<t:\d+:F>/);
+  assert.match(serialized, new RegExp(firstRole.id));
+  assert.match(serialized, /Created/);
+  assert.match(serialized, /Role History/);
+  assert.match(serialized, /Promotion/);
+  assert.match(serialized, /Demotion/);
+  assert.doesNotMatch(serialized, /Internal promotion/);
+  const privatePayload = buildMemberProfile({ member: profileMember, guild, history, showReasons: true });
+  assert.match(JSON.stringify(privatePayload.components[0].toJSON()), /Internal promotion/);
 });
 
 test('/info uses an optional user and inherits public visibility by default', () => {
@@ -127,12 +128,14 @@ test('info command retrieves selected user profile and respects hide', async () 
   };
   await execute(interaction);
   assert.equal(replies[0][1].flags, 0);
-  assert.match(replies[1][1].embeds[0].toJSON().description, /test.*developer/);
+  assert.equal(replies[1][1].flags, MessageFlags.IsComponentsV2);
+  assert.match(JSON.stringify(replies[1][1].components[0].toJSON()), /test.*developer/);
   assert.deepEqual(replies[1][1].allowedMentions, { parse: [] });
   replies.length = 0;
   interaction.options.getBoolean = () => true;
   await execute(interaction);
   assert.equal(replies[0][1].flags, MessageFlags.Ephemeral);
+  assert.equal(replies[1][1].flags, MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral);
   assert.doesNotMatch(JSON.stringify(replies[1][1]), /Internal promotion/);
 });
 

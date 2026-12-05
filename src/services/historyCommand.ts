@@ -4,7 +4,7 @@ import { MessageFlags, PermissionsBitField } from 'discord.js';
 import { config } from '../config.js';
 import { HISTORY_PAGE_SIZE } from '../constants.js';
 import { listCases } from '../db.js';
-import { buildPunishmentsEmbed, errorEmbed, infoEmbed } from '../utils/embeds.js';
+import { buildPunishmentsPayload, errorPayload, infoPayload, withVisibility } from '../utils/embeds.js';
 import { paginateInteraction } from '../utils/paginate.js';
 import { canSelfView, ensureModerator, selfViewDeniedText } from '../utils/permissions.js';
 
@@ -36,7 +36,7 @@ export async function executeHistory(interaction: ChatInputCommandInteraction<'c
 
   if (lookingUpSelf) {
     if (!canSelfView(interaction.member) && !inMutedCmds) {
-      await interaction.editReply({ embeds: [errorEmbed(selfViewDeniedText(), 'Lookup denied')] });
+      await interaction.editReply(withVisibility(errorPayload(selfViewDeniedText(), 'Lookup denied'), visibilityFlags(interaction)));
       return;
     }
   } else if (!(await ensureModerator(interaction, PermissionsBitField.Flags.ManageMessages, 'Manage Messages'))) {
@@ -50,9 +50,9 @@ export async function executeHistory(interaction: ChatInputCommandInteraction<'c
 
   const { total } = listCases({ guildId: interaction.guildId, userId: user.id, type, limit: 1 });
   if (!total) {
-    await interaction.editReply({
-      embeds: [infoEmbed('Punishments', `No records found for ${user.username}.`)],
-    });
+    await interaction.editReply(
+      withVisibility(infoPayload('Punishments', `No records found for ${user.username}.`), visibilityFlags(interaction)),
+    );
     return;
   }
 
@@ -60,7 +60,7 @@ export async function executeHistory(interaction: ChatInputCommandInteraction<'c
   await paginateInteraction(interaction, {
     totalPages,
     render: (page) =>
-      buildPunishmentsEmbed({
+      buildPunishmentsPayload({
         user,
         cases: listCases({
           guildId: interaction.guildId,

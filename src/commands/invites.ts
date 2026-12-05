@@ -1,6 +1,7 @@
-import type { ChatInputCommandInteraction, Client } from 'discord.js';
-import { EmbedBuilder, SlashCommandBuilder } from 'discord.js';
+import type { ChatInputCommandInteraction } from 'discord.js';
+import { SlashCommandBuilder, escapeMarkdown } from 'discord.js';
 import { getInviteStats } from '../services/inviteHistory.js';
+import { buildV2Payload, quoteLine, ts, withVisibility } from '../utils/embeds.js';
 import { visibilityFlags } from '../utils/visibility.js';
 
 export const data = new SlashCommandBuilder()
@@ -11,7 +12,8 @@ export const data = new SlashCommandBuilder()
     .setDescription('User to inspect (defaults to yourself)'));
 
 export async function execute(interaction: ChatInputCommandInteraction<'cached'>) {
-  await interaction.deferReply({ flags: visibilityFlags(interaction) });
+  const extraFlags = visibilityFlags(interaction);
+  await interaction.deferReply({ flags: extraFlags });
   const user = interaction.options.getUser('user') ?? interaction.user;
   const stats = getInviteStats(interaction.guildId, user.id);
 
@@ -27,35 +29,30 @@ export async function execute(interaction: ChatInputCommandInteraction<'cached'>
     console.warn('[invites] Could not fetch current invite links:', (error instanceof Error ? error.message : String(error)));
   }
 
-  const embed = new EmbedBuilder()
-    .setColor(0x8070D9)
-    .setAuthor({
-      name: (user.globalName ?? user.username) + ' / Invite Statistics',
-      iconURL: user.displayAvatarURL({ size: 256 })
-    })
-    .setTitle('Invite Tracking')
-    .setDescription('<@' + user.id + '>\n-# Verified invite attribution, based on new member joins observed by Opus System.')
-    .addFields(
-      { name: 'Members Invited', value: '**' + stats.total + '**', inline: true },
-      { name: 'Still in Server', value: '**' + stats.present + '**', inline: true },
-      { name: 'Left Server', value: '**' + stats.left + '**', inline: true }
-    )
-    .setThumbnail(user.displayAvatarURL({ size: 256 }))
-    .setTimestamp();
+  const displayName = escapeMarkdown(user.globalName ?? user.username);
+  const summaryLines = [
+    '**Invite Summary**',
+    quoteLine('Members Invited', `**${stats.total}**  ·  **Still in Server:** **${stats.present}**  ·  **Left:** **${stats.left}**`),
+    activeLinks
+      ? quoteLine('Existing Invite Links', `${activeLinks.count} active link(s)  ·  ${activeLinks.uses} historical use(s)`)
+      : null,
+    quoteLine(
+      'Tracking Period',
+      stats.since
+        ? `Since <t:${Math.floor(stats.since / 1000)}:F>\n> -# Link uses recorded before tracking began are not treated as verified member invites.`
+        : 'Tracking has not started yet.',
+    ),
+  ].filter(Boolean) as string[];
 
-  if (activeLinks) {
-    embed.addFields({
-      name: 'Existing Invite Links',
-      value: activeLinks.count + ' active link(s) · ' + activeLinks.uses + ' historical use(s) on those links',
-      inline: false
-    });
-  }
-  embed.addFields({
-    name: 'Tracking Period',
-    value: stats.since
-      ? 'Since <t:' + Math.floor(stats.since / 1000) + ':F>\n-# Link uses recorded before tracking began are not treated as verified member invites.'
-      : 'Tracking has not started yet.'
+  const payload = buildV2Payload({
+    color: 0x8070D9,
+    eyebrow: 'OPUS CLIENT  ·  INVITE TRACKING',
+    title: displayName,
+    subtitle: `<@${user.id}>\n-# Verified invite attribution based on new member joins observed by Opus System.`,
+    thumbnailUrl: user.displayAvatarURL({ size: 256 }),
+    blocks: [summaryLines.join('\n')],
+    footer: `Opus System  ·  One unique member per inviter  ·  Unattributed joins excluded  ·  ${ts(Date.now(), 'f')}`,
   });
-  embed.setFooter({ text: 'Opus System · One unique member per inviter · Unattributed joins are excluded' });
-  await interaction.editReply({ embeds: [embed], allowedMentions: { parse: [] } });
+
+  await interaction.editReply(withVisibility(payload, extraFlags) as Parameters<typeof interaction.editReply>[0]);
 }

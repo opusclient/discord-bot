@@ -1,4 +1,16 @@
-import { EmbedBuilder } from 'discord.js';
+import {
+  ActionRowBuilder,
+  ButtonBuilder,
+  ContainerBuilder,
+  EmbedBuilder,
+  MessageFlags,
+  SectionBuilder,
+  SeparatorBuilder,
+  SeparatorSpacingSize,
+  TextDisplayBuilder,
+  ThumbnailBuilder,
+  escapeMarkdown,
+} from 'discord.js';
 import type { User } from 'discord.js';
 
 export type PunishmentCase = {
@@ -40,6 +52,31 @@ type AuditEmbedOptions = {
   description: string;
   color?: number;
   fields?: Array<{ name: string; value: string; inline?: boolean }>;
+};
+
+export type V2Payload = {
+  flags: MessageFlags.IsComponentsV2;
+  components: ContainerBuilder[];
+  allowedMentions: { parse: [] };
+};
+
+export type V2ContainerOptions = {
+  color?: number;
+  eyebrow?: string | null;
+  title: string;
+  subtitle?: string | null;
+  thumbnailUrl?: string | null;
+  blocks?: Array<string | null | undefined>;
+  divideBlocks?: boolean;
+  footer?: string | null;
+  actionRow?: ActionRowBuilder<ButtonBuilder> | null;
+};
+
+export type V2NoticeOptions = {
+  eyebrow?: string | null;
+  color?: number;
+  thumbnailUrl?: string | null;
+  footer?: string | null;
 };
 import { CASE_STATUS, COLORS, TYPE_META } from '../constants.js';
 import { formatDuration, formatDurationCompact } from './duration.js';
@@ -191,4 +228,264 @@ export function buildAuditEmbed({ title, description, color = COLORS.audit, fiel
   const embed = baseEmbed(color).setTitle(title).setDescription(description).setTimestamp(Date.now());
   if (fields.length) embed.addFields(fields);
   return embed;
+}
+
+// ---------- Components V2 Design System ----------
+
+export function isV2Payload(value: unknown): value is V2Payload {
+  if (!value || typeof value !== 'object') return false;
+  const candidate = value as { flags?: unknown; components?: unknown };
+  return typeof candidate.flags === 'number' &&
+    (candidate.flags & MessageFlags.IsComponentsV2) === MessageFlags.IsComponentsV2 &&
+    Array.isArray(candidate.components);
+}
+
+export function withVisibility(payload: V2Payload, extraFlags: number = 0): {
+  flags: number;
+  components: ContainerBuilder[];
+  allowedMentions: { parse: [] };
+} {
+  return {
+    flags: payload.flags | extraFlags,
+    components: payload.components,
+    allowedMentions: payload.allowedMentions,
+  };
+}
+
+export const quoteLine = (label: string, value: unknown): string => `> **${label}:** ${value}`;
+
+export function quoteBlock(text: string): string {
+  return String(text ?? '')
+    .split(/\r?\n/)
+    .map((line) => (line.trim() ? `> ${line}` : '>'))
+    .join('\n');
+}
+
+function smallSeparator(divider: boolean = true): SeparatorBuilder {
+  return new SeparatorBuilder().setDivider(divider).setSpacing(SeparatorSpacingSize.Small);
+}
+
+export function buildV2Container({
+  color = COLORS.info,
+  eyebrow = 'OPUS CLIENT',
+  title,
+  subtitle = null,
+  thumbnailUrl = null,
+  blocks = [],
+  divideBlocks = false,
+  footer = null,
+  actionRow = null,
+}: V2ContainerOptions): ContainerBuilder {
+  const headerLines = [
+    eyebrow ? `-# ${eyebrow}` : null,
+    `## ${title}`,
+    subtitle ? subtitle : null,
+  ].filter(Boolean).join('\n');
+
+  const container = new ContainerBuilder().setAccentColor(color);
+  if (thumbnailUrl) {
+    container.addSectionComponents(
+      new SectionBuilder()
+        .addTextDisplayComponents(new TextDisplayBuilder().setContent(headerLines))
+        .setThumbnailAccessory(new ThumbnailBuilder().setURL(thumbnailUrl)),
+    );
+  } else {
+    container.addTextDisplayComponents(new TextDisplayBuilder().setContent(headerLines));
+  }
+
+  const cleanBlocks = blocks.map((b) => (b ?? '').trim()).filter(Boolean);
+  if (cleanBlocks.length) {
+    container.addSeparatorComponents(smallSeparator(true));
+    cleanBlocks.forEach((block, index) => {
+      if (index > 0) container.addSeparatorComponents(smallSeparator(divideBlocks));
+      container.addTextDisplayComponents(new TextDisplayBuilder().setContent(block.slice(0, 3500)));
+    });
+  }
+
+  if (footer || actionRow) {
+    container.addSeparatorComponents(smallSeparator(true));
+  }
+  if (footer) {
+    container.addTextDisplayComponents(new TextDisplayBuilder().setContent(`-# ${footer}`));
+  }
+  if (actionRow) {
+    container.addActionRowComponents(actionRow);
+  }
+  return container;
+}
+
+export function buildV2Payload(options: V2ContainerOptions): V2Payload {
+  return {
+    flags: MessageFlags.IsComponentsV2,
+    components: [buildV2Container(options)],
+    allowedMentions: { parse: [] },
+  };
+}
+
+function formatNoticeBody(description: string): string {
+  const clean = String(description ?? '').trim();
+  if (!clean) return '';
+  if (clean.startsWith('>')) return clean;
+  if (!clean.includes('\n')) return quoteBlock(clean);
+  const [first, ...rest] = clean.split(/\r?\n/);
+  const detailLines = rest.filter((line) => line.trim().length > 0);
+  return [first, ...detailLines.map((line) => (line.trim().startsWith('>') ? line : `> ${line}`))].join('\n');
+}
+
+export function successPayload(
+  description: string,
+  title: string = 'Success',
+  options: V2NoticeOptions = {},
+): V2Payload {
+  return buildV2Payload({
+    color: options.color ?? COLORS.success,
+    eyebrow: options.eyebrow ?? 'OPUS CLIENT  ·  COMPLETED',
+    title,
+    thumbnailUrl: options.thumbnailUrl ?? null,
+    blocks: [formatNoticeBody(description)],
+    footer: options.footer ?? null,
+  });
+}
+
+export function errorPayload(
+  description: string,
+  title: string = 'Action failed',
+  options: V2NoticeOptions = {},
+): V2Payload {
+  return buildV2Payload({
+    color: options.color ?? COLORS.error,
+    eyebrow: options.eyebrow ?? 'OPUS CLIENT  ·  ACTION FAILED',
+    title,
+    thumbnailUrl: options.thumbnailUrl ?? null,
+    blocks: [formatNoticeBody(description)],
+    footer: options.footer ?? null,
+  });
+}
+
+export function infoPayload(
+  title: string,
+  description: string,
+  options: V2NoticeOptions = {},
+): V2Payload {
+  return buildV2Payload({
+    color: options.color ?? COLORS.info,
+    eyebrow: options.eyebrow ?? 'OPUS CLIENT  ·  INFORMATION',
+    title,
+    thumbnailUrl: options.thumbnailUrl ?? null,
+    blocks: [formatNoticeBody(description)],
+    footer: options.footer ?? null,
+  });
+}
+
+export function buildActionPayload({
+  action,
+  target,
+  roleId = null,
+  durationMs = null,
+  reason = null,
+  guildName = null,
+  extraLines = [],
+}: ActionEmbedOptions & { extraLines?: string[] }): V2Payload {
+  const meta = TYPE_META[action as keyof typeof TYPE_META] ?? TYPE_META.note;
+  const mention = `<@${target.id}>`;
+  let sentence: string;
+  switch (action) {
+    case 'mute':
+      sentence = durationMs ? `Muted ${mention} for **${formatDurationCompact(durationMs)}**.` : `Muted ${mention} permanently.`;
+      break;
+    case 'ban':
+      sentence = durationMs ? `Banned ${mention} for **${formatDurationCompact(durationMs)}**.` : `Banned ${mention} permanently.`;
+      break;
+    case 'unmute':
+      sentence = `Unmuted ${mention}.`;
+      break;
+    case 'unban':
+      sentence = `Unbanned ${mention}.`;
+      break;
+    case 'kick':
+      sentence = `Kicked ${mention}.`;
+      break;
+    case 'warn':
+      sentence = `Warned ${mention}.`;
+      break;
+    case 'addrole':
+      sentence = `Assigned ${roleId ? `<@&${roleId}>` : 'role'} to ${mention}.`;
+      break;
+    case 'removerole':
+      sentence = `Removed ${roleId ? `<@&${roleId}>` : 'role'} from ${mention}.`;
+      break;
+    default:
+      sentence = mention;
+  }
+
+  const detailLines = [
+    quoteLine('Target', `${mention} (\`${target.id}\`)`),
+    action === 'mute' || action === 'ban'
+      ? quoteLine('Duration', durationMs ? formatDuration(durationMs) : 'Permanent')
+      : null,
+    roleId ? quoteLine('Role', `<@&${roleId}>`) : null,
+    reason ? quoteLine('Reason', truncate(reason, 300)) : null,
+    ...extraLines.map((line) => (line.startsWith('>') ? line : `> ${line}`)),
+  ].filter(Boolean) as string[];
+
+  const avatar = target.displayAvatarURL?.({ extension: 'png', size: 128 }) ?? null;
+  const footerParts = [guildName, ts(Date.now(), 'f')].filter(Boolean).join('  ·  ');
+
+  return buildV2Payload({
+    color: meta.color,
+    eyebrow: 'OPUS CLIENT  ·  MODERATION',
+    title: ACTION_TITLES[action as keyof typeof ACTION_TITLES] ?? 'Action applied',
+    subtitle: sentence,
+    thumbnailUrl: avatar,
+    blocks: [detailLines.join('\n')],
+    footer: footerParts,
+  });
+}
+
+export function buildCasePayload(
+  caseRow: PunishmentCase,
+  { clientId = null, summaryLine = null }: { clientId?: string | null; summaryLine?: string | null } = {},
+): V2Payload {
+  const meta = typeMeta(caseRow);
+  const lines = [
+    quoteLine('Status', statusLabel(caseRow)),
+    quoteLine('Target', `<@${caseRow.user_id}>`),
+    quoteLine('Staff', staffMention(caseRow, clientId)),
+    caseRow.duration_ms ? quoteLine('Duration', formatDuration(caseRow.duration_ms)) : null,
+    caseRow.reason ? quoteLine('Reason', truncate(caseRow.reason, 500)) : null,
+    caseRow.expires_at ? quoteLine('Expires', `${ts(caseRow.expires_at, 'F')} (${rel(caseRow.expires_at)})`) : null,
+    quoteLine('Created', ts(caseRow.created_at, 'F')),
+  ].filter(Boolean) as string[];
+
+  return buildV2Payload({
+    color: meta.color,
+    eyebrow: 'OPUS CLIENT  ·  CASE RECORD',
+    title: `Case #${caseRow.case_number}  ·  ${meta.label}`,
+    subtitle: summaryLine,
+    blocks: [lines.join('\n')],
+    footer: `User ID: \`${caseRow.user_id}\`  ·  ${ts(caseRow.created_at, 'f')}`,
+  });
+}
+
+export function buildPunishmentsPayload({
+  user,
+  cases,
+  page,
+  totalPages,
+  total,
+  guildName,
+  clientId = null,
+}: PunishmentsEmbedOptions): V2Payload {
+  const avatar = user.displayAvatarURL?.({ extension: 'png', size: 128 }) ?? null;
+  const blocks = cases.map((c) => punishmentEntry(c, { clientId }));
+  return buildV2Payload({
+    color: COLORS.info,
+    eyebrow: 'OPUS CLIENT  ·  MODERATION HISTORY',
+    title: `Punishments  ·  ${escapeMarkdown(user.username)}`,
+    subtitle: `**${total}** record(s)  ·  Page ${page + 1} of ${totalPages}`,
+    thumbnailUrl: avatar,
+    blocks,
+    divideBlocks: false,
+    footer: `${guildName}  ·  Page ${page + 1}/${totalPages}  ·  Total: ${total}  ·  ${ts(Date.now(), 'f')}`,
+  });
 }

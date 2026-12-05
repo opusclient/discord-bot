@@ -291,7 +291,9 @@ test('no source on demote must fail without mutations', async () => {
     new Map([[ids.first, user]]));
   const result = await executeRoleOperation(interaction, 'demote');
   assert.equal(user.calls.length, 0);
-  assert.match(changes.at(-1)[1].embeds[0].toJSON().description, /from_role/);
+  const lastReply = changes.at(-1)[1];
+  assert.equal(lastReply.flags & MessageFlags.IsComponentsV2, MessageFlags.IsComponentsV2);
+  assert.match(resultText(lastReply.components[0].toJSON()), /from_role/);
 });
 
 test('member at or above caller hierarchy cannot be mutated', async () => {

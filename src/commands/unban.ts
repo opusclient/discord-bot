@@ -1,10 +1,10 @@
 import type { ChatInputCommandInteraction, Client } from 'discord.js';
 import { visibilityFlags } from '../utils/visibility.js';
-import { MessageFlags, PermissionsBitField, SlashCommandBuilder } from 'discord.js';
+import { PermissionsBitField, SlashCommandBuilder } from 'discord.js';
 import { createCase, getActiveCases, setActiveCasesStatus } from '../db.js';
 import { logCase } from '../services/log.js';
 import { cancelCaseTimer } from '../services/scheduler.js';
-import { buildActionEmbed, errorEmbed } from '../utils/embeds.js';
+import { buildActionPayload, errorPayload, withVisibility } from '../utils/embeds.js';
 import { ensureBotPermissions, ensureModerator } from '../utils/permissions.js';
 
 export const data = new SlashCommandBuilder()
@@ -14,20 +14,21 @@ export const data = new SlashCommandBuilder()
   .addStringOption((o) => o.setName('reason').setDescription('Reason for the unban'));
 
 export async function execute(interaction: ChatInputCommandInteraction<'cached'>, client: Client) {
-  await interaction.deferReply({ flags: visibilityFlags(interaction) });
+  const extraFlags = visibilityFlags(interaction);
+  await interaction.deferReply({ flags: extraFlags });
 
   if (!(await ensureModerator(interaction, PermissionsBitField.Flags.BanMembers, 'Ban Members'))) return;
   if (!(await ensureBotPermissions(interaction, PermissionsBitField.Flags.BanMembers, 'Ban Members'))) return;
 
   const userId = interaction.options.getString('user_id', true).trim();
   if (!/^\d{17,20}$/.test(userId)) {
-    await interaction.editReply({ embeds: [errorEmbed('Invalid user ID (must be a numeric ID).')] });
+    await interaction.editReply(withVisibility(errorPayload('Invalid user ID (must be a numeric ID).'), extraFlags));
     return;
   }
 
   const existing = await interaction.guild.bans.fetch(userId).catch(() => null);
   if (!existing) {
-    await interaction.editReply({ embeds: [errorEmbed(`<@${userId}> is not banned.`)] });
+    await interaction.editReply(withVisibility(errorPayload(`<@${userId}> is not banned.`), extraFlags));
     return;
   }
 
@@ -41,7 +42,7 @@ export async function execute(interaction: ChatInputCommandInteraction<'cached'>
       `Unban by ${interaction.user.tag}${reason ? `: ${reason}` : ''}`.slice(0, 512),
     );
   } catch (err) {
-    await interaction.editReply({ embeds: [errorEmbed(`Could not unban: ${(err instanceof Error ? err.message : String(err))}`)] });
+    await interaction.editReply(withVisibility(errorPayload(`Could not unban: ${(err instanceof Error ? err.message : String(err))}`), extraFlags));
     return;
   }
 
@@ -53,7 +54,8 @@ export async function execute(interaction: ChatInputCommandInteraction<'cached'>
     reason,
   });
   await logCase(interaction.guild, caseRow, { clientId: client.user?.id ?? '' });
-  await interaction.editReply({
-    embeds: [buildActionEmbed({ action: 'unban', target: existing.user, reason, guildName: interaction.guild.name })],
-  });
+  await interaction.editReply(withVisibility(
+    buildActionPayload({ action: 'unban', target: existing.user, reason, guildName: interaction.guild.name }),
+    extraFlags,
+  ) as Parameters<typeof interaction.editReply>[0]);
 }

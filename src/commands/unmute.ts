@@ -1,8 +1,8 @@
 import type { ChatInputCommandInteraction, Client } from 'discord.js';
 import { visibilityFlags } from '../utils/visibility.js';
-import { MessageFlags, PermissionsBitField, SlashCommandBuilder } from 'discord.js';
+import { PermissionsBitField, SlashCommandBuilder } from 'discord.js';
 import { removeMute } from '../services/mutes.js';
-import { buildActionEmbed, errorEmbed } from '../utils/embeds.js';
+import { buildActionPayload, errorPayload, withVisibility } from '../utils/embeds.js';
 import { canModerateMember, ensureBotPermissions, ensureModerator } from '../utils/permissions.js';
 
 export const data = new SlashCommandBuilder()
@@ -12,7 +12,8 @@ export const data = new SlashCommandBuilder()
   .addStringOption((o) => o.setName('reason').setDescription('Reason for the unmute'));
 
 export async function execute(interaction: ChatInputCommandInteraction<'cached'>, client: Client) {
-  await interaction.deferReply({ flags: visibilityFlags(interaction) });
+  const extraFlags = visibilityFlags(interaction);
+  await interaction.deferReply({ flags: extraFlags });
 
   if (!(await ensureModerator(interaction, PermissionsBitField.Flags.ManageRoles, 'Manage Roles'))) return;
   if (!(await ensureBotPermissions(interaction, PermissionsBitField.Flags.ManageRoles, 'Manage Roles'))) return;
@@ -31,16 +32,15 @@ export async function execute(interaction: ChatInputCommandInteraction<'cached'>
       clientId: client.user?.id ?? '',
     });
     if (!caseRow) {
-      await interaction.editReply({ embeds: [errorEmbed(`<@${user.id}> is not muted.`)] });
+      await interaction.editReply(withVisibility(errorPayload(`<@${user.id}> is not muted.`), extraFlags));
       return;
     }
-    await interaction.editReply({
-      embeds: [
-        buildActionEmbed({ action: 'unmute', target: user, reason, guildName: interaction.guild.name }),
-      ],
-    });
+    await interaction.editReply(withVisibility(
+      buildActionPayload({ action: 'unmute', target: user, reason, guildName: interaction.guild.name }),
+      extraFlags,
+    ) as Parameters<typeof interaction.editReply>[0]);
   } catch (err) {
     console.error('[unmute]', err);
-    await interaction.editReply({ embeds: [errorEmbed(`Could not unmute: ${(err instanceof Error ? err.message : String(err))}`)] });
+    await interaction.editReply(withVisibility(errorPayload(`Could not unmute: ${(err instanceof Error ? err.message : String(err))}`), extraFlags));
   }
 }

@@ -4,7 +4,7 @@ import type { Guild, Client } from 'discord.js';
 type SetupResult = { label: string; status: string; detail: string };
 import { COLORS } from '../constants.js';
 import { deleteInstallMessage, getInstallMessage, listInstallMessages, setInstallMessage } from '../db.js';
-import { baseEmbed, truncate } from '../utils/embeds.js';
+import { baseEmbed, buildV2Payload, truncate } from '../utils/embeds.js';
 import { AUDIT_LOG_MESSAGE_KEY } from './auditlog.js';
 import { STATUS_MESSAGE_KEY, refreshStatusMessage } from './status.js';
 import { SERVER_STATS_MESSAGE_KEY } from './serverstats.js';
@@ -136,6 +136,23 @@ export async function runUninstall(client: Client, guild: Guild): Promise<SetupR
     results.push({label:'Installed panels',status:'Not found',detail:'No bot-owned panel records were found.'});
   }
   return results;
+}
+
+export function buildSetupSummaryPayload(results: SetupResult[], {title='Opus System',description='',report=false}: { title?: string; description?: string; report?: boolean } = {}) {
+  const counts = new Map<string, number>();
+  for (const row of results) counts.set(row.status,(counts.get(row.status)??0)+1);
+  const failed = results.some(row=>INSTALL_DELAYING_STATUSES.has(row.status));
+  const summaryStats = report ? [...counts].map(([status,count])=>`${status}: **${count}**`).join('  ·  ') : null;
+  const rowsText = results.slice(0,25).map(row =>
+    `> **${truncate(row.label, 80)}:** \`${row.status}\` — ${truncate(row.detail ?? 'No details', 220) || '—'}`
+  ).join('\n');
+  return buildV2Payload({
+    color: failed ? COLORS.warn : COLORS.info,
+    eyebrow: 'OPUS CLIENT  ·  SYSTEM SETUP',
+    title,
+    subtitle: [description, summaryStats].filter(Boolean).join('\n'),
+    blocks: [rowsText],
+  });
 }
 
 export function buildSetupSummaryEmbed(results: SetupResult[], {title='Opus System',description='',report=false}: { title?: string; description?: string; report?: boolean } = {}) {
