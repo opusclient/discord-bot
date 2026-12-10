@@ -130,9 +130,11 @@ test('Delegation expires when the qualifying team role is removed', () => {
   assert.equal(development.roles.has(moderator), true);
 });
 
-test('Management delegation is never a public self-role', () => {
+test('Management delegation and team ping roles are never public self-roles', () => {
   assert.match(addSelfRoleEntry(staffManagement).error, /cannot be self-assigned/);
   assert.match(addSelfRoleEntry(devManagement).error, /cannot be self-assigned/);
+  assert.match(addSelfRoleEntry({ id: config.staffPingRoleId, name: 'Staff' }).error, /cannot be self-assigned/);
+  assert.match(addSelfRoleEntry(developerRole).error, /cannot be self-assigned/);
 });
 
 test('Discord Developer cannot manage Development through native Administrator or its specialty', () => {

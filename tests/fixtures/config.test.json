@@ -102,7 +102,8 @@
     "1900000000000000048",
     "1900000000000000050",
     "1900000000000000051",
-    "1900000000000000052"
+    "1900000000000000052",
+    "1900000000000000053"
   ],
   "muteInternalCategoryIds": [
     "1900000000000000013",
@@ -204,9 +205,18 @@
   },
   "logChannels": {
     "automodChannelId": "1900000000000000042",
-    "blacklistChannelId": "1900000000000000015"
+    "blacklistChannelId": "1900000000000000015",
+    "punishmentChannelId": ""
   },
   "developmentAccessRoleId": "1900000000000000050",
   "staffManagementRoleId": "1900000000000000051",
-  "developmentManagementRoleId": "1900000000000000052"
+  "developmentManagementRoleId": "1900000000000000052",
+  "staffPingRoleId": "1900000000000000053",
+  "osi": {
+    "trustedBotIds": [],
+    "exemptExecutorIds": [],
+    "windowSeconds": 15,
+    "autoRecoverChannels": true,
+    "guardChannelPermissions": true
+  }
 }

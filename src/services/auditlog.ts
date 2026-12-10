@@ -9,7 +9,7 @@ type AuditOptions = {
 };
 type AuditLogSendOptions = { content?: string | null; files?: MessageCreateOptions['files'] };
 
-import { config, updateFileConfig } from '../config.js';
+import { configuredGuildIds, getGuildConfig, isConfiguredGuildId, updateFileConfig } from '../config.js';
 import { COLORS } from '../constants.js';
 import { deleteInstallMessage, getInstallMessage, getTicketByChannel, setInstallMessage } from '../db.js';
 import { baseEmbed, truncate } from '../utils/embeds.js';
@@ -20,13 +20,16 @@ import { archiveLogMessage } from './logIntegrityStore.js';
 export const AUDIT_LOG_MESSAGE_KEY = 'audit_log';
 
 export function shouldLogMessageActivity(guildId: string | null | undefined, channelId: string | null | undefined): boolean {
-  if (!guildId || guildId !== config.guildId || !config.modLogChannelId || !channelId) {
+  if (!guildId || !isConfiguredGuildId(guildId) || !channelId) {
     return false;
   }
-  if ([config.auditLogChannelId, config.modLogChannelId,
-       config.tickets?.logChannelId,
-       config.logChannels?.automodChannelId,
-       config.logChannels?.blacklistChannelId].filter(Boolean).includes(channelId)) {
+  const cfg = getGuildConfig(guildId);
+  if (!cfg.modLogChannelId) return false;
+  if ([cfg.auditLogChannelId, cfg.modLogChannelId,
+       cfg.tickets?.logChannelId,
+       cfg.logChannels?.automodChannelId,
+       cfg.logChannels?.blacklistChannelId,
+       cfg.logChannels?.punishmentChannelId].filter(Boolean).includes(channelId)) {
     return false;
   }
   return !getTicketByChannel(guildId, channelId);
@@ -42,8 +45,9 @@ const ENTRY_MAX_AGE_MS = 10 * 1000;
 // Finds or creates the audit log channel. An existing `audit-log` channel is adopted
 // before creating a fresh one; the id is persisted back to config.json either way.
 export async function ensureAuditLogChannel(guild: Guild, { reason = 'Audit log channel setup' }: { reason?: string } = {}) {
-  let channel = config.auditLogChannelId
-    ? await guild.channels.fetch(config.auditLogChannelId).catch(() => null)
+  const cfg = getGuildConfig(guild.id);
+  let channel = cfg.auditLogChannelId
+    ? await guild.channels.fetch(cfg.auditLogChannelId).catch(() => null)
     : null;
 
   if (!channel) {
@@ -58,8 +62,8 @@ export async function ensureAuditLogChannel(guild: Guild, { reason = 'Audit log 
       );
     }
     // Place it in the mod log's category (when there is one) so the logs sit together.
-    const modChannel = config.modLogChannelId
-      ? await guild.channels.fetch(config.modLogChannelId).catch(() => null)
+    const modChannel = cfg.modLogChannelId
+      ? await guild.channels.fetch(cfg.modLogChannelId).catch(() => null)
       : null;
     channel = await guild.channels.create({
       name: AUDIT_CHANNEL_NAME,
@@ -71,8 +75,8 @@ export async function ensureAuditLogChannel(guild: Guild, { reason = 'Audit log 
     console.log(`[auditlog] Created the #${channel.name} channel (${channel.id}).`);
   }
 
-  if (config.auditLogChannelId !== channel.id) {
-    updateFileConfig({ auditLogChannelId: channel.id });
+  if (cfg.auditLogChannelId !== channel.id) {
+    updateFileConfig({ auditLogChannelId: channel.id }, guild.id);
     console.log(`[auditlog] Saved auditLogChannelId=${channel.id} to config.json.`);
   }
   return channel;
@@ -81,10 +85,11 @@ export async function ensureAuditLogChannel(guild: Guild, { reason = 'Audit log 
 // @everyone loses all view/send; the mod role keeps read-only access. The bot posts
 // through its Administrator perms role (and channel-permission-free admin).
 export function buildAuditLogOverwrites(guild: Guild): OverwriteResolvable[] {
+  const cfg = getGuildConfig(guild.id);
   const overwrites: OverwriteResolvable[] = [
     { id: guild.roles.everyone.id, deny: [PermissionsBitField.Flags.ViewChannel, PermissionsBitField.Flags.SendMessages] },
   ];
-  if (config.modRoleId) overwrites.push({ id: config.modRoleId, allow: [PermissionsBitField.Flags.ViewChannel, PermissionsBitField.Flags.ReadMessageHistory] });
+  if (cfg.modRoleId) overwrites.push({ id: cfg.modRoleId, allow: [PermissionsBitField.Flags.ViewChannel, PermissionsBitField.Flags.ReadMessageHistory] });
   return overwrites;
 }
 
@@ -119,11 +124,12 @@ function buildAuditLogNotice(guild: Guild) {
 }
 
 // Edits the stored notice in the audit channel, or posts a new one when missing.
-export async function refreshAuditLogNotice(client: Client) {
-  const channelId = config.auditLogChannelId;
+export async function refreshAuditLogNotice(client: Client, targetGuildId?: string | null) {
+  const guildId = targetGuildId ?? configuredGuildIds()[0] ?? '';
+  const channelId = getGuildConfig(guildId).auditLogChannelId;
   if (!channelId) return null;
 
-  const guild = client.guilds.cache.get(config.guildId);
+  const guild = client.guilds.cache.get(guildId);
   if (!guild) return null;
 
   const channel = await guild.channels.fetch(channelId).catch(() => null);
@@ -157,10 +163,11 @@ export function clearAuditLogNotice(guildId: string): number {
 
 export async function sendAuditLog(guild: Guild, embed: EmbedBuilder, { content = null, files = [] }: AuditLogSendOptions = {}) {
   try {
-    if (!config.auditLogChannelId) return null;
+    const channelId = getGuildConfig(guild.id).auditLogChannelId;
+    if (!channelId) return null;
     const channel =
-      guild.channels.cache.get(config.auditLogChannelId) ??
-      (await guild.channels.fetch(config.auditLogChannelId).catch(() => null));
+      guild.channels.cache.get(channelId) ??
+      (await guild.channels.fetch(channelId).catch(() => null));
     if (!channel || !channel.isTextBased()) return null;
     const sent = await channel.send({ content: content ?? undefined, embeds: [embed], files, allowedMentions: { parse: [] } });
     await archiveLogMessage(sent).catch(error =>
@@ -212,7 +219,7 @@ function memberCard(embed: EmbedBuilder, author: User | null | undefined, author
 
 export async function logDeletedMessage(client: Client, message: DeletedMessage) {
   const guild = message?.guild;
-  if (!guild || guild.id !== config.guildId) return null;
+  if (!guild || !isConfiguredGuildId(guild.id)) return null;
   if (!shouldLogMessageActivity(message.guild.id, message.channel.id)) return null;
 
   const authorId = message.author?.id ?? null; // partial messages carry nothing but ids
@@ -292,7 +299,7 @@ const fmtSize = (bytes: number): string => {
 
 export async function logEditedMessage(client: Client, oldMessage: DeletedMessage, newMessage: DeletedMessage) {
   const guild = newMessage?.guild;
-  if (!guild || guild.id !== config.guildId) return null;
+  if (!guild || !isConfiguredGuildId(guild.id)) return null;
   if (!shouldLogMessageActivity(newMessage.guild.id, newMessage.channel.id)) return null;
   const author = newMessage.author;
   if (!author || author.bot || newMessage.webhookId) return null; // bot/webhook edits are noise
@@ -324,7 +331,7 @@ export async function logEditedMessage(client: Client, oldMessage: DeletedMessag
 
 export async function logBulkDeleted(client: Client, channel: GuildTextBasedChannel, messages: ReadonlyCollection<string, DeletedMessage>) {
   const guild = channel?.guild;
-  if (!guild || guild.id !== config.guildId) return null;
+  if (!guild || !isConfiguredGuildId(guild.id)) return null;
   if (!shouldLogMessageActivity(channel.guild.id, channel.id)) return null;
 
   const entry = await findAuditEntry(guild, AuditLogEvent.MessageBulkDelete, { channelId: channel.id });

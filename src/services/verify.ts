@@ -6,7 +6,7 @@
 import { ActionRowBuilder, ButtonBuilder, ButtonStyle, ChannelType, ContainerBuilder, MessageFlags, PermissionsBitField, SectionBuilder, TextDisplayBuilder, ThumbnailBuilder } from 'discord.js';
 import type { Guild, GuildChannel, Client, GuildMember, Role, ButtonInteraction, ChatInputCommandInteraction, OverwriteResolvable } from 'discord.js';
 
-import { config, updateFileConfig } from '../config.js';
+import { configuredGuildIds, getGuildConfig, updateFileConfig } from '../config.js';
 import { COLORS } from '../constants.js';
 import { getInstallMessage, listTicketChannelIds, listVoiceChannelIds, setInstallMessage } from '../db.js';
 import { baseEmbed } from '../utils/embeds.js';
@@ -16,17 +16,24 @@ export const VERIFY_MESSAGE_KEY = 'verify';
 export const VERIFY_BUTTON_ID = 'verify_button';
 
 // Verification is enabled once a verify channel is configured (or created by /install).
-export const isVerifyEnabled = () => Boolean(config.verify?.enabled === true && config.verify?.channelId);
+export const isVerifyEnabled = (guildId?: string | null) => {
+  const cfg = getGuildConfig(guildId);
+  return Boolean(cfg.verify?.enabled === true && cfg.verify?.channelId);
+};
 
-export const isGateEnabled = () => !config.serverManagedByOpusManager && isVerifyEnabled() && config.verify?.gate === true;
+export const isGateEnabled = (guildId?: string | null) => {
+  const cfg = getGuildConfig(guildId);
+  return !cfg.serverManagedByOpusManager && isVerifyEnabled(guildId) && cfg.verify?.gate === true;
+};
 
 // The gate never touches these channels: the verify channel itself stays open to
 // @everyone (it must be the only thing unverified members can see), the do-not-type
 // channel stays open so the trap keeps catching bots, and the muted-commands channel
 // keeps its own locked-down overwrites.
-function gateExcludedIds() {
+function gateExcludedIds(guildId?: string | null) {
+  const cfg = getGuildConfig(guildId);
   return new Set(
-    [config.verify?.channelId, config.doNotType?.channelId, config.mutedBotCmdsChannelId].filter(Boolean),
+    [cfg.verify?.channelId, cfg.doNotType?.channelId, cfg.mutedBotCmdsChannelId].filter(Boolean),
   );
 }
 
@@ -35,25 +42,26 @@ function gateExcludedIds() {
 // Finds or creates the verify channel (config.verify.channelId takes priority; the
 // found/created channel id is persisted back, like the auto-created roles).
 export async function ensureVerifyChannel(guild: Guild, { reason = 'Verify channel setup' }: { reason?: string } = {}) {
-  const name = String(config.verify?.channelName || 'verify');
-  let channel = config.verify?.channelId
-    ? await guild.channels.fetch(config.verify.channelId).catch(() => null)
+  const cfg = getGuildConfig(guild.id);
+  const name = String(cfg.verify?.channelName || 'verify');
+  let channel = cfg.verify?.channelId
+    ? await guild.channels.fetch(cfg.verify.channelId).catch(() => null)
     : null;
   if (!channel) {
     const pool = (await guild.channels.fetch().catch(() => null)) ?? guild.channels.cache;
     channel = [...pool.values()].find((c) => c?.isTextBased() && c.name.toLowerCase() === name.toLowerCase()) ?? null;
   }
-  if (!channel && config.serverManagedByOpusManager) throw new Error('Verify channel must be configured by Opus Manager');
+  if (!channel && cfg.serverManagedByOpusManager) throw new Error('Verify channel must be configured by Opus Manager');
   if (!channel) {
     channel = await guild.channels.create({ name, type: ChannelType.GuildText, reason });
     console.log(`[verify] Created the "#${channel.name}" channel (${channel.id}).`);
   }
-  if (config.verify?.channelId !== channel.id) {
-    updateFileConfig({ verify: { channelId: channel.id } });
+  if (cfg.verify?.channelId !== channel.id) {
+    updateFileConfig({ verify: { channelId: channel.id } }, guild.id);
     console.log(`[verify] Saved verify.channelId=${channel.id} to config.json.`);
   }
   // The verify channel must stay open to @everyone (sending is denied - the button is the gate).
-  if (!config.serverManagedByOpusManager && 'permissionOverwrites' in channel) {
+  if (!cfg.serverManagedByOpusManager && 'permissionOverwrites' in channel) {
     await channel.permissionOverwrites.edit(guild.roles.everyone, { ViewChannel: true, SendMessages: false }, { reason });
   }
   return channel;
@@ -98,11 +106,13 @@ export function buildVerifyPayload(guild: Guild): { components: ContainerBuilder
 }
 
 // Edits the stored Verification message, or posts a new one when missing. Safe to call often.
-export async function refreshVerifyMessage(client: Client) {
-  const channelId = config.verify?.channelId;
-  if (!isVerifyEnabled() || !channelId) return null;
+export async function refreshVerifyMessage(client: Client, targetGuildId?: string | null) {
+  const guildId = targetGuildId ?? configuredGuildIds()[0] ?? '';
+  const cfg = getGuildConfig(guildId);
+  const channelId = cfg.verify?.channelId;
+  if (!isVerifyEnabled(guildId) || !channelId) return null;
 
-  const guild = client.guilds.cache.get(config.guildId);
+  const guild = client.guilds.cache.get(guildId);
   if (!guild) return null;
 
   const channel = await guild.channels.fetch(channelId).catch(() => null);
@@ -139,28 +149,30 @@ export async function refreshVerifyMessage(client: Client) {
 }
 
 function buildVerificationRequiredEmbed(guild: Guild, userId: string, { inDm = false }: { inDm?: boolean } = {}) {
+  const gate = isGateEnabled(guild.id);
   return baseEmbed(COLORS.warn)
     .setTitle('Verification required')
     .setDescription(
       [
         `Welcome to **${guild.name}**, <@${userId}>.`,
-        isGateEnabled() ? 'You cannot see any other channel yet.' : 'Verification is available for your account.',
+        gate ? 'You cannot see any other channel yet.' : 'Verification is available for your account.',
         inDm
-          ? (isGateEnabled() ? 'Press **Verify** below to unlock the server.' : 'Press **Verify** below to complete verification.')
-          : (isGateEnabled() ? 'Press **Verify** in the verification channel to unlock the server.' : 'Press **Verify** in the verification channel to complete verification.'),
+          ? (gate ? 'Press **Verify** below to unlock the server.' : 'Press **Verify** below to complete verification.')
+          : (gate ? 'Press **Verify** in the verification channel to unlock the server.' : 'Press **Verify** in the verification channel to complete verification.'),
       ].join('\n'),
     )
     .setFooter({ text: guild.name });
 }
 
 export async function sendVerifyNotification(member: GuildMember) {
-  if (!isVerifyEnabled() || member.user?.bot) return { sent: false, pinged: false };
-  if (config.verifiedRoleId && member.roles.cache.has(config.verifiedRoleId)) {
+  const cfg = getGuildConfig(member.guild?.id);
+  if (!isVerifyEnabled(member.guild?.id) || member.user?.bot) return { sent: false, pinged: false };
+  if (cfg.verifiedRoleId && member.roles.cache.has(cfg.verifiedRoleId)) {
     return { sent: false, pinged: false };
   }
 
   let pinged = false;
-  const channel = await member.guild.channels.fetch(config.verify.channelId).catch(() => null);
+  const channel = await member.guild.channels.fetch(cfg.verify.channelId).catch(() => null);
   if (channel?.isTextBased()) {
     try {
       const message = await channel.send({
@@ -198,8 +210,9 @@ export async function sendVerifyNotification(member: GuildMember) {
 // channel keeps only the static Verification panel. Scans recent messages for ones
 // mentioning the (now verified) member; the panel message itself is never touched.
 export async function sweepVerifyPings(member: GuildMember): Promise<number> {
-  if (!isVerifyEnabled()) return 0;
-  const channel = await member.guild.channels.fetch(config.verify.channelId).catch(() => null);
+  const cfg = getGuildConfig(member.guild?.id);
+  if (!isVerifyEnabled(member.guild?.id)) return 0;
+  const channel = await member.guild.channels.fetch(cfg.verify.channelId).catch(() => null);
   if (!channel || !channel.isTextBased()) return 0;
 
   const messages = await channel.messages.fetch({ limit: 50 }).catch(() => null);
@@ -227,13 +240,13 @@ export async function sweepVerifyPings(member: GuildMember): Promise<number> {
 // interaction, so membership is resolved against the configured guild. No overwrite
 // changes are needed - the role already carries the allows that unlock the gate.
 export async function verifyMember(interaction: ButtonInteraction | ChatInputCommandInteraction) {
-  if (!isVerifyEnabled()) return { error: 'Verification is not configured yet.' };
   let guild = interaction.guild;
   let member = interaction.member as GuildMember | null;
   if (!guild || !member) {
-    guild = interaction.client.guilds.cache.get(config.guildId) ?? null;
+    guild = interaction.client.guilds.cache.get(configuredGuildIds()[0] ?? '') ?? null;
     member = guild ? await guild.members.fetch(interaction.user.id).catch(() => null) : null;
   }
+  if (!isVerifyEnabled(guild?.id)) return { error: 'Verification is not configured yet.' };
   if (!guild) return { error: 'Configured Discord server is unavailable.' };
   if (!member) return { error: 'You are no longer a member of the server.' };
   try {
@@ -262,8 +275,9 @@ export function gateMemberOptions(channel: GuildChannel): { ViewChannel: true; C
 // Roles that keep explicit allows everywhere the gate locks content: the verified
 // (Member) role, the mod role and the Bots role (so bot accounts are never locked out).
 export async function gateAllowRoles(guild: Guild, memberRole: Role | null = null): Promise<Role[]> {
+  const cfg = getGuildConfig(guild.id);
   const roles: Role[] = [];
-  for (const id of [memberRole?.id, config.verifiedRoleId, config.modRoleId, config.botsRoleId].filter((id): id is string => Boolean(id))) {
+  for (const id of [memberRole?.id, cfg.verifiedRoleId, cfg.modRoleId, cfg.botsRoleId].filter((id): id is string => Boolean(id))) {
     if (roles.some((r) => r.id === id)) continue;
     const role =
       memberRole?.id === id ? memberRole : (guild.roles.cache.get(id) ?? (await guild.roles.fetch(id).catch(() => null)));
@@ -278,7 +292,7 @@ export async function applyVerifyGate(guild: Guild, memberRole: Role | null, rea
   const allowRoles = await gateAllowRoles(guild, memberRole);
   if (!allowRoles.length) return { ok: 0, failed: 0, skipped: true };
 
-  const excluded = gateExcludedIds();
+  const excluded = gateExcludedIds(guild.id);
   let ok = 0;
   let failed = 0;
   for (const channel of guild.channels.cache.values()) {
@@ -312,7 +326,7 @@ export async function applyGateOverwrite(channel: GuildChannel, allowRoles: Role
 // Channels that manage their own visibility (tickets are created with an @everyone
 // overwrite) and the always-open channels are left alone.
 export async function applyGateOverwriteForNewChannel(channel: GuildChannel) {
-  if (!isGateEnabled() || gateExcludedIds().has(channel.id)) return null;
+  if (!isGateEnabled(channel.guild?.id) || gateExcludedIds(channel.guild?.id).has(channel.id)) return null;
   if (channel.permissionOverwrites.cache.has(channel.guild.roles.everyone.id)) return null;
 
   const allowRoles = await gateAllowRoles(channel.guild);
@@ -327,7 +341,7 @@ export async function applyGateOverwriteForNewChannel(channel: GuildChannel) {
 export async function liftVerifyGate(guild: Guild, reason: string = 'Lift the verification gate') {
   const skip = new Set(
     [
-      ...gateExcludedIds(),
+      ...gateExcludedIds(guild.id),
       ...listTicketChannelIds(guild.id),
       ...listVoiceChannelIds(guild.id),
     ].filter(Boolean),

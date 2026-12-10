@@ -28,7 +28,7 @@ export async function execute(interaction: ChatInputCommandInteraction<'cached'>
   if (!('revoked' in result)) {
     return interaction.editReply(withVisibility(errorPayload('Ticket staff update did not return results.'), extraFlags));
   }
-  const remaining = ticketStaffRoleIds();
+  const remaining = ticketStaffRoleIds(interaction.guildId);
   const lines = [];
   if (result.revoked) {
     lines.push(`<@&${role.id}> no longer manages tickets.`);

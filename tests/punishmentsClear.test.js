@@ -22,8 +22,18 @@ function makeContext({ caseid = null, user = null, type = null, reason = null } 
   const modLogs = [];
   const bans = new Map([[targetId, { user: { id: targetId } }]]);
   const removedRoles = [];
+  const timeoutCalls = [];
+  let communicationDisabledUntilTimestamp = Date.now() + 600_000;
   const targetMember = {
     id: targetId,
+    get communicationDisabledUntilTimestamp() {
+      return communicationDisabledUntilTimestamp;
+    },
+    isCommunicationDisabled: () => Boolean(communicationDisabledUntilTimestamp && communicationDisabledUntilTimestamp > Date.now()),
+    timeout: async (durationMs, auditReason) => {
+      timeoutCalls.push({ durationMs, auditReason });
+      communicationDisabledUntilTimestamp = durationMs ? Date.now() + durationMs : null;
+    },
     roles: {
       highest: { position: 5 },
       cache: new Map([[config.muteRoleId, { id: config.muteRoleId, name: 'Muted' }]]),
@@ -50,7 +60,7 @@ function makeContext({ caseid = null, user = null, type = null, reason = null } 
     },
     channels: { cache: channelsCache, fetch: async (id) => channelsCache.get(id) ?? null },
     members: {
-      me: { id: '123456789012345600', permissions: new PermissionsBitField(['ManageGuild', 'ManageRoles', 'BanMembers']), roles: { highest: { position: 99 } } },
+      me: { id: '123456789012345600', permissions: new PermissionsBitField(['ManageGuild', 'ManageRoles', 'ModerateMembers', 'BanMembers']), roles: { highest: { position: 99 } } },
       fetch: async (arg) => {
         const id = typeof arg === 'string' ? arg : arg?.user;
         return id === targetId ? targetMember : null;
@@ -85,7 +95,7 @@ function makeContext({ caseid = null, user = null, type = null, reason = null } 
       return payload;
     },
   };
-  return { interaction, replies, modLogs, bans, removedRoles };
+  return { interaction, replies, modLogs, bans, removedRoles, timeoutCalls };
 }
 
 test('punishments clear rejects when neither caseid nor user is provided', async () => {
@@ -119,7 +129,8 @@ test('punishments clear with caseid hides the case, enforces owner check and pre
 test('punishments clear without caseid filters by type when given and clears all user history otherwise', async () => {
   const targetUser = { id: targetId, displayAvatarURL: () => 'https://cdn.discordapp.com/embed/avatars/0.png' };
   const warnCase = createCase({ guildId, userId: targetId, moderatorId: modId, type: 'warn', reason: 'Spam' });
-  const muteCase = createCase({ guildId, userId: targetId, moderatorId: modId, type: 'mute', reason: 'Timeout' });
+  const muteCase = createCase({ guildId, userId: targetId, moderatorId: modId, type: 'mute', reason: 'Mute test' });
+  const timeoutCase = createCase({ guildId, userId: targetId, moderatorId: modId, type: 'timeout', durationMs: 600_000, reason: 'Timeout test' });
   const banCase = createCase({ guildId, userId: targetId, moderatorId: modId, type: 'ban', reason: 'Severe' });
   const otherUserCase = createCase({ guildId, userId: otherId, moderatorId: modId, type: 'warn', reason: 'Keep me' });
 
@@ -127,6 +138,7 @@ test('punishments clear without caseid filters by type when given and clears all
   await execute(warnOnly.interaction, { user: { id: '123456789012345600' } });
   assert.equal(listCases({ guildId, userId: targetId, type: 'warn' }).total, 0);
   assert.equal(listCases({ guildId, userId: targetId, type: 'mute' }).total, 1);
+  assert.equal(listCases({ guildId, userId: targetId, type: 'timeout' }).total, 1);
   assert.equal(getCaseByNumber(guildId, warnCase.case_number).hidden, 1);
   assert.equal(getCaseByNumber(guildId, muteCase.case_number).hidden, 0);
 
@@ -135,10 +147,13 @@ test('punishments clear without caseid filters by type when given and clears all
   assert.equal(listCases({ guildId, userId: targetId }).total, 0);
   assert.equal(getCaseByNumber(guildId, muteCase.case_number).hidden, 1);
   assert.equal(getCaseByNumber(guildId, muteCase.case_number).status, 'removed');
+  assert.equal(getCaseByNumber(guildId, timeoutCase.case_number).hidden, 1);
+  assert.equal(getCaseByNumber(guildId, timeoutCase.case_number).status, 'removed');
   assert.equal(getCaseByNumber(guildId, banCase.case_number).hidden, 1);
   assert.equal(getCaseByNumber(guildId, banCase.case_number).status, 'removed');
   assert.equal(clearAll.bans.has(targetId), false);
   assert.equal(clearAll.removedRoles.length, 1);
+  assert.deepEqual(clearAll.timeoutCalls.map(c => c.durationMs), [null]);
   assert.equal(clearAll.modLogs.length, 1);
   assert.match(JSON.stringify(clearAll.replies[0].components[0].toJSON()), /Punishment History Cleared/);
   assert.equal(listCases({ guildId, userId: otherId }).total, 1);

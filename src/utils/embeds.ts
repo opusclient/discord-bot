@@ -23,6 +23,9 @@ export type PunishmentCase = {
   expires_at?: number | null;
   duration_ms?: number | null;
   user_id: string;
+  revoked_by?: string | null;
+  revoked_reason?: string | null;
+  revoked_at?: number | null;
 };
 
 type UserPreview = Pick<User, 'username' | 'displayAvatarURL'>;
@@ -81,6 +84,57 @@ export type V2NoticeOptions = {
 import { CASE_STATUS, COLORS, TYPE_META } from '../constants.js';
 import { formatDuration, formatDurationCompact } from './duration.js';
 
+export type HealthState = 'online' | 'degraded' | 'offline';
+
+export const HEALTH_INDICATOR: Record<
+  HealthState,
+  { dot: string; color: number; label: string; summary: string }
+> = {
+  online: {
+    dot: '<:status_online:1579751406834032720>',
+    color: COLORS.success,
+    label: 'Online',
+    summary: 'All Systems Operational',
+  },
+  degraded: {
+    dot: '<:status_degraded:1579751409320988702>',
+    color: COLORS.kick,
+    label: 'Degraded',
+    summary: 'Partially Degraded',
+  },
+  offline: {
+    dot: '<:status_offline:1579751411556679692>',
+    color: COLORS.error,
+    label: 'Offline',
+    summary: 'Outage Detected',
+  },
+};
+
+export function metricHealthState(value: number, warnAt: number, criticalAt: number): HealthState {
+  if (value >= criticalAt) return 'offline';
+  if (value >= warnAt) return 'degraded';
+  return 'online';
+}
+
+export function resolveOverallHealth(states: HealthState[]): HealthState {
+  if (states.some((state) => state === 'offline')) return 'offline';
+  if (states.some((state) => state === 'degraded')) return 'degraded';
+  return 'online';
+}
+
+export function hasMessageV2Flag(message: { flags?: unknown } | null | undefined): boolean {
+  if (!message?.flags) return false;
+  const flags = message.flags as { has?: (bit: number) => boolean; bitfield?: number | bigint };
+  if (typeof flags.has === 'function') return Boolean(flags.has(MessageFlags.IsComponentsV2));
+  if (typeof flags.bitfield === 'number' || typeof flags.bitfield === 'bigint') {
+    return (Number(flags.bitfield) & MessageFlags.IsComponentsV2) === MessageFlags.IsComponentsV2;
+  }
+  if (typeof message.flags === 'number') {
+    return (message.flags & MessageFlags.IsComponentsV2) === MessageFlags.IsComponentsV2;
+  }
+  return false;
+}
+
 export const ts = (ms: number, style: string = 'F'): string => `<t:${Math.floor(ms / 1000)}:${style}>`;
 export const rel = (ms: number): string => ts(ms, 'R');
 
@@ -101,10 +155,15 @@ const statusLabel = (caseRow: PunishmentCase): string => {
   return status.label;
 };
 
-const staffMention = (caseRow: PunishmentCase, clientId: string | null): string =>
-  caseRow.moderator_id === 'system' || (clientId && caseRow.moderator_id === clientId)
+const actorLabel = (actorId: string | null | undefined, clientId: string | null): string =>
+  actorId === 'system' || (clientId && actorId === clientId)
     ? 'System (automatic)'
-    : `<@${caseRow.moderator_id}>`;
+    : actorId
+      ? `<@${actorId}>`
+      : 'Unknown';
+
+const staffMention = (caseRow: PunishmentCase, clientId: string | null): string =>
+  actorLabel(caseRow.moderator_id, clientId);
 
 // One punishment block, e.g.:
 // ● **MUTE** ( `#9887` ) | 10 days ago
@@ -129,6 +188,12 @@ export function punishmentEntry(caseRow: PunishmentCase, { clientId = null }: { 
   lines.push(`> **Reason:** ${reason}`);
   lines.push(`> **Staff:** ${staffMention(caseRow, clientId)}`);
   if (caseRow.expires_at) lines.push(`> **Expires:** ${rel(caseRow.expires_at)}`);
+  if (caseRow.status === 'revoked') {
+    lines.push(
+      `> **Revoked by:** ${actorLabel(caseRow.revoked_by, clientId)}${caseRow.revoked_at ? ` (${rel(caseRow.revoked_at)})` : ''}`,
+    );
+    lines.push(`> **Revoke Reason:** ${truncate(caseRow.revoked_reason || 'No reason provided', 150)}`);
+  }
   return lines.join('\n');
 }
 
@@ -146,11 +211,14 @@ export function buildPunishmentsEmbed({ user, cases, page, totalPages, total, gu
 
 const ACTION_TITLES = {
   mute: 'User Muted',
+  timeout: 'User Timed Out',
+  untimeout: 'Timeout Removed',
   unmute: 'User Unmuted',
   kick: 'User Kicked',
   ban: 'User Banned',
   unban: 'User Unbanned',
   warn: 'User Warned',
+  unwarn: 'Warning Revoked',
   note: 'Note Added',
   alert: 'Alert',
   addrole: 'Role Added',
@@ -166,6 +234,12 @@ export function buildActionEmbed({ action, target, roleId = null, durationMs = n
     case 'mute':
       sentence = durationMs ? `Muted ${mention} for **${formatDurationCompact(durationMs)}**.` : `Muted ${mention} permanently.`;
       break;
+    case 'timeout':
+      sentence = durationMs ? `Timed out ${mention} for **${formatDurationCompact(durationMs)}**.` : `Timed out ${mention}.`;
+      break;
+    case 'untimeout':
+      sentence = `Removed timeout for ${mention}.`;
+      break;
     case 'ban':
       sentence = durationMs ? `Banned ${mention} for **${formatDurationCompact(durationMs)}**.` : `Banned ${mention} permanently.`;
       break;
@@ -180,6 +254,9 @@ export function buildActionEmbed({ action, target, roleId = null, durationMs = n
       break;
     case 'warn':
       sentence = `Warned ${mention}.`;
+      break;
+    case 'unwarn':
+      sentence = `Revoked warning for ${mention}.`;
       break;
     case 'addrole':
       sentence = `Gave ${mention} the ${roleId ? `<@&${roleId}>` : 'role'}.`;
@@ -203,21 +280,34 @@ export function buildActionEmbed({ action, target, roleId = null, durationMs = n
   return embed;
 }
 
-// Detailed single-case embed (used by /case view).
+// Detailed single-case embed (used in #punishment-logs / mod logs).
 export function buildCaseEmbed(caseRow: PunishmentCase, { clientId = null }: { clientId?: string | null } = {}): EmbedBuilder {
   const meta = typeMeta(caseRow);
+  const color =
+    caseRow.status === 'revoked'
+      ? COLORS.success
+      : caseRow.status === 'expired'
+        ? COLORS.gray
+        : meta.color;
+  const statusSuffix =
+    caseRow.status === 'revoked' ? ' (Revoked)' : caseRow.status === 'expired' ? ' (Expired)' : '';
   const lines = [
     `**Status:** ${statusLabel(caseRow)}`,
-    `**User:** <@${caseRow.user_id}>`,
+    `**User:** <@${caseRow.user_id}> (\`${caseRow.user_id}\`)`,
     `**Staff:** ${staffMention(caseRow, clientId)}`,
   ];
   if (caseRow.reason) lines.push(`**Reason:** ${truncate(caseRow.reason, 500)}`);
   if (caseRow.duration_ms) lines.push(`**Duration:** ${formatDuration(caseRow.duration_ms)}`);
   if (caseRow.expires_at) lines.push(`**Expires:** ${ts(caseRow.expires_at, 'F')} (${rel(caseRow.expires_at)})`);
+  if (caseRow.status === 'revoked') {
+    lines.push(`**Revoked by:** ${actorLabel(caseRow.revoked_by, clientId)}`);
+    lines.push(`**Revoke Reason:** ${truncate(caseRow.revoked_reason || 'No reason provided', 500)}`);
+    if (caseRow.revoked_at) lines.push(`**Revoked:** ${ts(caseRow.revoked_at, 'F')} (${rel(caseRow.revoked_at)})`);
+  }
   lines.push(`**Created:** ${ts(caseRow.created_at, 'F')}`);
 
-  return baseEmbed(meta.color)
-    .setTitle(`Case #${caseRow.case_number} • ${meta.label}`)
+  return baseEmbed(color)
+    .setTitle(`Case #${caseRow.case_number} • ${meta.label}${statusSuffix}`)
     .setDescription(lines.join('\n'))
     .setFooter({ text: `User ID: ${caseRow.user_id}` })
     .setTimestamp(caseRow.created_at);
@@ -393,6 +483,12 @@ export function buildActionPayload({
     case 'mute':
       sentence = durationMs ? `Muted ${mention} for **${formatDurationCompact(durationMs)}**.` : `Muted ${mention} permanently.`;
       break;
+    case 'timeout':
+      sentence = durationMs ? `Timed out ${mention} for **${formatDurationCompact(durationMs)}**.` : `Timed out ${mention}.`;
+      break;
+    case 'untimeout':
+      sentence = `Removed timeout for ${mention}.`;
+      break;
     case 'ban':
       sentence = durationMs ? `Banned ${mention} for **${formatDurationCompact(durationMs)}**.` : `Banned ${mention} permanently.`;
       break;
@@ -408,6 +504,9 @@ export function buildActionPayload({
     case 'warn':
       sentence = `Warned ${mention}.`;
       break;
+    case 'unwarn':
+      sentence = `Revoked warning for ${mention}.`;
+      break;
     case 'addrole':
       sentence = `Assigned ${roleId ? `<@&${roleId}>` : 'role'} to ${mention}.`;
       break;
@@ -420,7 +519,7 @@ export function buildActionPayload({
 
   const detailLines = [
     quoteLine('Target', `${mention} (\`${target.id}\`)`),
-    action === 'mute' || action === 'ban'
+    action === 'mute' || action === 'timeout' || action === 'ban'
       ? quoteLine('Duration', durationMs ? formatDuration(durationMs) : 'Permanent')
       : null,
     roleId ? quoteLine('Role', `<@&${roleId}>`) : null,
@@ -447,6 +546,12 @@ export function buildCasePayload(
   { clientId = null, summaryLine = null }: { clientId?: string | null; summaryLine?: string | null } = {},
 ): V2Payload {
   const meta = typeMeta(caseRow);
+  const color =
+    caseRow.status === 'revoked'
+      ? COLORS.success
+      : caseRow.status === 'expired'
+        ? COLORS.gray
+        : meta.color;
   const lines = [
     quoteLine('Status', statusLabel(caseRow)),
     quoteLine('Target', `<@${caseRow.user_id}>`),
@@ -454,11 +559,14 @@ export function buildCasePayload(
     caseRow.duration_ms ? quoteLine('Duration', formatDuration(caseRow.duration_ms)) : null,
     caseRow.reason ? quoteLine('Reason', truncate(caseRow.reason, 500)) : null,
     caseRow.expires_at ? quoteLine('Expires', `${ts(caseRow.expires_at, 'F')} (${rel(caseRow.expires_at)})`) : null,
+    caseRow.status === 'revoked' ? quoteLine('Revoked by', actorLabel(caseRow.revoked_by, clientId)) : null,
+    caseRow.status === 'revoked' ? quoteLine('Revoke Reason', truncate(caseRow.revoked_reason || 'No reason provided', 500)) : null,
+    caseRow.status === 'revoked' && caseRow.revoked_at ? quoteLine('Revoked', `${ts(caseRow.revoked_at, 'F')} (${rel(caseRow.revoked_at)})`) : null,
     quoteLine('Created', ts(caseRow.created_at, 'F')),
   ].filter(Boolean) as string[];
 
   return buildV2Payload({
-    color: meta.color,
+    color,
     eyebrow: 'OPUS CLIENT  ·  CASE RECORD',
     title: `Case #${caseRow.case_number}  ·  ${meta.label}`,
     subtitle: summaryLine,

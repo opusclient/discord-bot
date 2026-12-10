@@ -1,18 +1,33 @@
 import { randomUUID, createHash } from 'node:crypto';
-import { existsSync, unlinkSync } from 'node:fs';
-import { AuditLogEvent, ChannelType, EmbedBuilder, PermissionFlagsBits, ActionRowBuilder, ButtonBuilder, ButtonStyle, MessageFlags } from 'discord.js';
+import { existsSync, readFileSync, unlinkSync } from 'node:fs';
+import { AuditLogEvent, ActionRowBuilder, ButtonBuilder, ButtonStyle, MessageFlags } from 'discord.js';
 import type { Guild, GuildMember, PartialGuildMember, Role, RoleResolvable, Client, ButtonInteraction } from 'discord.js';
-import type { AuthorityIncident } from './authorityDecisions.js';
+import { config, configuredGuildIds, getGuildConfig, isConfiguredGuildId } from '../config.js';
+import { db } from '../db.js';
+import { planRoleRestoration } from './authorityDecisions.js';
+import type { AuthorityIncident, RoleConfiguration } from './authorityDecisions.js';
+import { isMemberQuarantined } from './osiAntiNuke.js';
+import {
+  cleanRoleIds,
+  ensureSecurityAlertChannel,
+  fetchAuditActor,
+  getAlertChannelId,
+  getDangerousPermissionNames,
+  isInternalMemberOp,
+  isInternalRoleOp,
+  osiMode,
+  protectedRoleIds,
+  readyGuilds,
+  safeOsiText,
+  sameRoleIdSet,
+  sendSecurityAlertEmbed,
+  serializeRoleDefinition,
+  setAlertChannelId,
+  store,
+} from './osiCore.js';
+import type { OsiMode } from './osiCore.js';
 
-type RoleDefinition = {
-  name: string;
-  permissions: string;
-  color: number;
-  hoist: boolean;
-  mentionable: boolean;
-  position: number;
-  managed: boolean;
-};
+type RoleDefinition = RoleConfiguration;
 
 type RoleMutationRequest = {
   action: 'add' | 'remove' | 'set';
@@ -22,82 +37,50 @@ type RoleMutationRequest = {
   lock?: boolean;
 };
 
-import { config } from '../config.js';
-import { db } from '../db.js';
-import { AuthorityDecisionStore, planRoleRestoration } from './authorityDecisions.js';
-
-const store = new AuthorityDecisionStore(db);
-const clean = (values: Iterable<string> | null | undefined): string[] => [...new Set(Array.from(values ?? [], String))].sort();
-export function isMemberUnderAuthorityReview(guildId: string, memberId: string): boolean {
-  return Boolean(db.prepare("SELECT 1 FROM authority_incidents WHERE guild_id=? AND target_id=? AND status IN ('pending','restore_pending','restore_failed') LIMIT 1").get(guildId, memberId));
-}
-const same = (a: string[], b: string[]): boolean => JSON.stringify(clean(a)) === JSON.stringify(clean(b));
-const fromMember = (member: GuildMember): string[] => clean([...member.roles.cache.keys()].filter(id => id !== member.guild.id && !member.guild.roles.cache.get(id)?.managed));
-const safe = (value: unknown, size: number = 120): string => String(value ?? '').slice(0, size).replaceAll('\\', '\\\\').replaceAll('`', '\\`');
+const clean = cleanRoleIds;
+const same = sameRoleIdSet;
+const fromMember = (member: GuildMember): string[] =>
+  clean([...member.roles.cache.keys()].filter(id => id !== member.guild.id && !member.guild.roles.cache.get(id)?.managed));
 const delay = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
-const readyGuilds = new Set<string>();
 const busy = new Map<string, Promise<GuildMember>>();
 const changes = new Set<string>();
-let alertId: string | null = null;
+const restoringRoleIds = new Set<string>();
 let monitor: NodeJS.Timeout | null = null;
 const resetMarker = new URL('../../data/authority-reset-baseline.once', import.meta.url);
-export const authorityIntegrityMode = (): 'enforce' | 'monitor' => process.env.OPUS_AUTHORITY_MODE === 'enforce' ? 'enforce' : 'monitor';
 
-db.exec(`
-  CREATE TABLE IF NOT EXISTS authority_member_snapshots (
-    guild_id TEXT NOT NULL,
-    member_id TEXT NOT NULL,
-    roles_json TEXT NOT NULL,
-    updated_at INTEGER NOT NULL,
-    PRIMARY KEY(guild_id, member_id)
+export { protectedRoleIds };
+export const authorityIntegrityMode = (): OsiMode => osiMode();
+
+export function isMemberUnderAuthorityReview(guildId: string, memberId: string): boolean {
+  if (authorityIntegrityMode() === 'off') return false;
+  if (isMemberQuarantined(guildId, memberId)) return true;
+  return Boolean(
+    db.prepare(
+      "SELECT 1 FROM authority_incidents WHERE guild_id=? AND target_id=? AND status IN ('pending','restore_pending','restore_failed') LIMIT 1"
+    ).get(guildId, memberId)
   );
-  CREATE TABLE IF NOT EXISTS authority_member_intents (
-    id TEXT PRIMARY KEY,
-    guild_id TEXT NOT NULL,
-    member_id TEXT NOT NULL,
-    actor_id TEXT,
-    before_json TEXT NOT NULL,
-    after_json TEXT NOT NULL,
-    reason TEXT NOT NULL,
-    status TEXT NOT NULL,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
-  );
-  CREATE INDEX IF NOT EXISTS idx_authority_intents_member ON authority_member_intents(guild_id, member_id, created_at);
-  CREATE TABLE IF NOT EXISTS authority_member_departures (guild_id TEXT NOT NULL, member_id TEXT NOT NULL, roles_json TEXT NOT NULL, departed_at INTEGER NOT NULL);
-  CREATE INDEX IF NOT EXISTS idx_authority_member_departures ON authority_member_departures(guild_id,member_id,departed_at);
-  CREATE TABLE IF NOT EXISTS authority_baseline_epochs (
-    guild_id TEXT NOT NULL,
-    epoch_key TEXT NOT NULL,
-    accepted_at INTEGER NOT NULL,
-    members INTEGER NOT NULL,
-    roles INTEGER NOT NULL,
-    incidents INTEGER NOT NULL,
-    PRIMARY KEY(guild_id,epoch_key)
-  );
-  CREATE TABLE IF NOT EXISTS authority_role_snapshots (
-    guild_id TEXT NOT NULL,
-    role_id TEXT NOT NULL,
-    definition_json TEXT NOT NULL,
-    updated_at INTEGER NOT NULL,
-    PRIMARY KEY(guild_id,role_id)
-  );
-`);
+}
 
 const getSnapshot = (guildId: string, memberId: string): string[] | null => {
   const row = db.prepare('SELECT roles_json FROM authority_member_snapshots WHERE guild_id = ? AND member_id = ?').get(guildId, memberId);
   return row ? JSON.parse(String(row.roles_json)) : null;
 };
+
 const putSnapshot = (guildId: string, memberId: string, roleIds: string[]) => db.prepare(
   'INSERT INTO authority_member_snapshots (guild_id,member_id,roles_json,updated_at) VALUES (?,?,?,?) ON CONFLICT(guild_id,member_id) DO UPDATE SET roles_json=excluded.roles_json,updated_at=excluded.updated_at'
 ).run(guildId, memberId, JSON.stringify(clean(roleIds)), Date.now());
+
 const recordIntent = (id: string, guildId: string, memberId: string, actorId: string | null, before: string[], after: string[], reason: string) => db.prepare(
   "INSERT INTO authority_member_intents(id,guild_id,member_id,actor_id,before_json,after_json,reason,status,created_at,updated_at) VALUES (?,?,?,?,?,?,?,'prepared',?,?)"
 ).run(id, guildId, memberId, actorId ?? null, JSON.stringify(before), JSON.stringify(after), reason, Date.now(), Date.now());
-const markIntent = (id: string, status: string) => db.prepare('UPDATE authority_member_intents SET status=?, updated_at=? WHERE id=?').run(status, Date.now(), id);
+
+const markIntent = (id: string, status: string) =>
+  db.prepare('UPDATE authority_member_intents SET status=?, updated_at=? WHERE id=?').run(status, Date.now(), id);
+
 const pendingIntent = (guildId: string, memberId: string, roles: string[]): boolean => db.prepare(
   "SELECT * FROM authority_member_intents WHERE guild_id=? AND member_id=? AND status='prepared' ORDER BY created_at DESC LIMIT 12"
 ).all(guildId, memberId).some(row => same(JSON.parse(String(row.after_json)), roles) && Date.now() - Number(row.created_at) < 10000);
+
 const conflictSince = (incident: AuthorityIncident, roleIds: string[]): string[] => {
   const rows = db.prepare(
     "SELECT before_json, after_json FROM authority_member_intents WHERE guild_id=? AND member_id=? AND status='confirmed' AND created_at > ?"
@@ -110,45 +93,41 @@ const conflictSince = (incident: AuthorityIncident, roleIds: string[]): string[]
   }))];
 };
 
-export function protectedRoleIds(): Set<string> {
-  return new Set([
-    ...(config.roleBranches?.staff ?? []),
-    ...(config.roleBranches?.development ?? []),
-    ...(config.roleBranches?.specialties ?? []),
-    config.staffManagementRoleId,
-    config.developmentManagementRoleId,
-    config.developmentAccessRoleId,
-    config.botRoleId,
-    ...config.protectedRoleIds ?? []
-  ].filter(Boolean));
-}
-
-function roleDefinition(role: Role): RoleDefinition {
-  return {
-    name: role.name,
-    permissions: role.permissions.bitfield.toString(),
-    color: role.color,
-    hoist: role.hoist,
-    mentionable: role.mentionable,
-    position: role.position,
-    managed: role.managed
-  };
-}
-
 function roleSnapshot(guildId: string, roleId: string): RoleDefinition | null {
   const row = db.prepare('SELECT definition_json FROM authority_role_snapshots WHERE guild_id=? AND role_id=?').get(guildId, roleId);
   return row ? JSON.parse(String(row.definition_json)) : null;
 }
+
 function saveRoleSnapshot(role: Role): void {
-  db.prepare('INSERT INTO authority_role_snapshots(guild_id,role_id,definition_json,updated_at) VALUES (?,?,?,?) ON CONFLICT(guild_id,role_id) DO UPDATE SET definition_json=excluded.definition_json,updated_at=excluded.updated_at')
-    .run(role.guild.id, role.id, JSON.stringify(roleDefinition(role)), Date.now());
+  db.prepare(
+    'INSERT INTO authority_role_snapshots(guild_id,role_id,definition_json,updated_at) VALUES (?,?,?,?) ON CONFLICT(guild_id,role_id) DO UPDATE SET definition_json=excluded.definition_json,updated_at=excluded.updated_at'
+  ).run(role.guild.id, role.id, JSON.stringify(serializeRoleDefinition(role)), Date.now());
 }
 
-export async function withAuthorizedRoleMutation(member: GuildMember, { action, roles, reason, actorId = null, lock = true }: RoleMutationRequest): Promise<GuildMember> {
+function sameRoleSecurityProps(a: RoleDefinition, b: RoleDefinition): boolean {
+  return (
+    a.name === b.name &&
+    a.permissions === b.permissions &&
+    a.color === b.color &&
+    a.hoist === b.hoist &&
+    a.mentionable === b.mentionable &&
+    a.managed === b.managed
+  );
+}
+
+export async function withAuthorizedRoleMutation(
+  member: GuildMember,
+  { action, roles, reason, actorId = null, lock = true }: RoleMutationRequest
+): Promise<GuildMember> {
   if (!['add', 'remove', 'set'].includes(action)) throw new Error('Invalid role action');
-  if (authorityIntegrityMode() === 'enforce' && !readyGuilds.has(member.guild.id)) {
+  const mode = authorityIntegrityMode();
+  if (mode === 'enforce' && !readyGuilds.has(member.guild.id)) {
     throw new Error('Authority integrity has not initialized; role mutations are blocked');
   }
+  if (mode !== 'off' && !isInternalMemberOp(member.guild.id, member.id) && isMemberQuarantined(member.guild.id, member.id)) {
+    throw new Error('This member is under active OSI quarantine. Only the Server Owner may release them.');
+  }
+
   const work = async () => {
     const current = await member.guild.members.fetch({ user: member.id, force: true, cache: true });
     const before = fromMember(current);
@@ -157,31 +136,39 @@ export async function withAuthorizedRoleMutation(member: GuildMember, { action, 
       action === 'add' ? clean([...before, ...inputs]) :
         before.filter(id => !inputs.includes(id));
     if (same(before, after)) return current;
-    const id = randomUUID();
-    recordIntent(id, member.guild.id, member.id, actorId, before, after, reason);
+
+    const trackAuthority = mode !== 'off';
+    const id = trackAuthority ? randomUUID() : null;
+    if (id) recordIntent(id, member.guild.id, member.id, actorId, before, after, reason);
     try {
-      if (action === 'set') await current.roles.set([...new Set([...after, ...[...current.roles.cache.values()].filter(r => r.managed).map(r => r.id)])], reason);
-      else if (action === 'add') await current.roles.add(roles, reason);
-      else await current.roles.remove(roles, reason);
+      if (action === 'set') {
+        await current.roles.set([...new Set([...after, ...[...current.roles.cache.values()].filter(r => r.managed).map(r => r.id)])], reason);
+      } else if (action === 'add') {
+        await current.roles.add(roles, reason);
+      } else {
+        await current.roles.remove(roles, reason);
+      }
       const verified = await member.guild.members.fetch({ user: member.id, force: true, cache: true });
       const actual = fromMember(verified);
       if (!same(actual, after)) throw new Error('Role authorization did not verify Discord role state');
-      db.exec('BEGIN IMMEDIATE');
-      try {
-        const trustedBefore = getSnapshot(member.guild.id, member.id);
-        const trustedAfter = !trustedBefore || action === 'set' ? after :
-          action === 'add' ? clean([...trustedBefore, ...inputs]) :
-            trustedBefore.filter(id => !inputs.includes(id));
-        putSnapshot(member.guild.id, member.id, trustedAfter);
-        markIntent(id, 'confirmed');
-        db.exec('COMMIT');
-      } catch (error) {
-        db.exec('ROLLBACK');
-        throw error;
+      if (id) {
+        db.exec('BEGIN IMMEDIATE');
+        try {
+          const trustedBefore = getSnapshot(member.guild.id, member.id);
+          const trustedAfter = !trustedBefore || action === 'set' ? after :
+            action === 'add' ? clean([...trustedBefore, ...inputs]) :
+              trustedBefore.filter(roleId => !inputs.includes(roleId));
+          putSnapshot(member.guild.id, member.id, trustedAfter);
+          markIntent(id, 'confirmed');
+          db.exec('COMMIT');
+        } catch (error) {
+          db.exec('ROLLBACK');
+          throw error;
+        }
       }
       return verified;
     } catch (error) {
-      markIntent(id, 'failed');
+      if (id) markIntent(id, 'failed');
       throw error;
     }
   };
@@ -206,51 +193,51 @@ async function findActor(guild: Guild, memberId: string, before: string[], after
   }) ?? null;
 }
 
-function classify(before: string[], after: string[]): { level: number; changed: string[] } {
+function classify(guild: Guild, before: string[], after: string[]): { level: number; changed: string[] } {
   const ids = [...new Set([...before, ...after])].filter(id => before.includes(id) !== after.includes(id));
-  const sensitive = protectedRoleIds();
-  const critical = ids.some(id => sensitive.has(id));
+  const sensitive = protectedRoleIds(guild.id);
+  const critical = ids.some(id => {
+    if (sensitive.has(id)) return true;
+    const role = guild.roles.cache.get(id);
+    return Boolean(role && getDangerousPermissionNames(role.permissions.bitfield).length > 0);
+  });
   return { level: critical ? 3 : ids.length > 2 ? 2 : 1, changed: ids };
 }
 
-function alertChannel(guild: Guild) {
-  return alertId ? guild.channels.cache.get(alertId) ?? null : null;
-}
-
-async function alert(guild: Guild, incident: AuthorityIncident | null, { actorId = null, description = '', buttons = true }: { actorId?: string | null; description?: string; buttons?: boolean } = {}) {
-  const channel = alertChannel(guild);
-  if (!channel?.isTextBased()) {
-    console.error('[OAI] Alert channel unavailable:', incident?.id, description);
-    return;
-  }
+async function alert(
+  guild: Guild,
+  incident: AuthorityIncident | null,
+  { actorId = null, description = '', buttons = true }: { actorId?: string | null; description?: string; buttons?: boolean } = {}
+) {
   if (!incident) return;
-  const embed = new EmbedBuilder()
-    .setColor(incident.level === 3 ? 0xdc3545 : 0xf0ad4e)
-    .setTitle('OPUS AUTHORITY INTEGRITY / INCIDENT #' + incident.id)
-    .setDescription('**Level:** ' + incident.level + '\n**Status:** ' + incident.status +
-      '\n**Target:** ' + (incident.target_id ? '<@' + incident.target_id + '>' : 'Unknown') +
-      '\n**Actor:** ' + (actorId ? '<@' + actorId + '>' : 'Unverified') +
-      '\n' + safe(description, 1400))
-    .setTimestamp();
   const components = buttons && ['pending', 'kept_manager'].includes(incident.status)
     ? [new ActionRowBuilder<ButtonBuilder>().addComponents(
       new ButtonBuilder().setCustomId('oai:keep:' + incident.id).setLabel('Keep Changes').setStyle(ButtonStyle.Secondary).setDisabled(incident.status !== 'pending'),
       new ButtonBuilder().setCustomId('oai:restore:' + incident.id).setLabel(incident.status === 'kept_manager' ? 'Founder Revert' : 'Restore Previous State').setStyle(ButtonStyle.Danger),
       new ButtonBuilder().setCustomId('oai:details:' + incident.id).setLabel('View Diff').setStyle(ButtonStyle.Primary)
-    )] : [];
-  await channel.send({
-    embeds: [embed], components,
-    allowedMentions: { parse: [] }
-  }).catch(error => console.error('[OAI] Alert send failed', error.message));
+    )]
+    : [];
+  const ok = await sendSecurityAlertEmbed(guild, {
+    title: 'OPUS SECURITY INTEGRITY / INCIDENT #' + incident.id,
+    level: incident.level,
+    description: '**Level:** ' + incident.level + '\n**Status:** ' + incident.status +
+      '\n**Target:** ' + (incident.target_id ? '<@' + incident.target_id + '>' : 'Unknown') +
+      '\n**Actor:** ' + (actorId ? '<@' + actorId + '>' : 'Unverified') +
+      '\n' + safeOsiText(description, 1400),
+    components,
+  });
+  if (!ok) {
+    console.error('[OSI] Alert channel unavailable:', incident.id, description);
+  }
 }
 
 async function incidentForDrift(member: GuildMember, before: string[], after: string[], source: string): Promise<AuthorityIncident | null> {
-  const { level, changed } = classify(before, after);
+  const { level, changed } = classify(member.guild, before, after);
   if (changed.length === 0) return null;
   const key = member.guild.id + ':' + member.id + ':' + Date.now() + ':' + createHash('sha256').update(JSON.stringify([before, after, source])).digest('hex').slice(0, 12);
   const actor = source === 'live' ? await findActor(member.guild, member.id, before, after) : null;
-  const attributed = Boolean(actor && actor.executorId && actor.executorId !== member.guild.client.user.id);
-  const incident = store.open({
+  const attributed = Boolean(actor && actor.executorId && actor.executorId !== member.guild.client.user?.id);
+  return store.open({
     guildId: member.guild.id,
     incidentKey: key,
     level: Math.max(level, 2),
@@ -261,12 +248,11 @@ async function incidentForDrift(member: GuildMember, before: string[], after: st
     afterRoles: after,
     context: { source, severity: level, changed, auditId: actor?.id ?? null, actorAttribution: attributed ? 'verified' : 'unknown' }
   });
-  return incident;
 }
 
 async function restoreMemberIncident(guild: Guild, incident: AuthorityIncident, actorId: string): Promise<{ verified: boolean }> {
   if (!incident.target_id) throw new Error('Authority incident has no target member');
-  if (incident.context.kind === 'role_definition') throw new Error('Role definition restoration requires dedicated review');
+  if (incident.context.kind?.startsWith('role_')) throw new Error('Role definition restoration requires dedicated review');
   const member = await guild.members.fetch({ user: incident.target_id, force: true, cache: true });
   if (!member) throw new Error('Member is no longer present');
   const changed = [...new Set([...incident.beforeRoles, ...incident.afterRoles])]
@@ -283,53 +269,30 @@ async function restoreMemberIncident(guild: Guild, incident: AuthorityIncident, 
   await withAuthorizedRoleMutation(member, {
     action: 'set',
     roles: desired,
-    reason: 'Opus Authority Integrity incident #' + incident.id + ' restored by ' + actorId,
+    reason: 'Opus Security Integrity incident #' + incident.id + ' restored by ' + actorId,
     actorId
   });
   const verified = await guild.members.fetch({ user: incident.target_id, force: true, cache: true });
   return { verified: same(fromMember(verified), desired) };
 }
 
-async function ensureAlertChannel(guild: Guild) {
-  const existing = guild.channels.cache.find(channel => channel.name === 'security-alerts' && channel.type === ChannelType.GuildText);
-  if (existing) {
-    alertId = existing.id;
-    return existing;
-  }
-  const anchor = config.auditLogChannelId
-    ? await guild.channels.fetch(config.auditLogChannelId).catch(() => null)
-    : null;
-  const channel = await guild.channels.create({
-    name: 'security-alerts',
-    type: ChannelType.GuildText,
-    parent: anchor?.parentId ?? undefined,
-    permissionOverwrites: [
-      { id: guild.id, deny: [PermissionFlagsBits.ViewChannel] },
-      { id: config.roleBranches.founder, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ReadMessageHistory] },
-      { id: config.roleBranches.manager, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ReadMessageHistory] }
-    ],
-    reason: 'Opus Authority Integrity: dedicated security review channel'
-  });
-  alertId = channel.id;
-  return channel;
-}
-
-
 export function acceptCurrentAuthorityBaseline(guild: Guild, { epochKey = 'owner-accepted-20261121' }: { epochKey?: string } = {}) {
-  if (!guild || guild.id !== config.guildId) throw new Error('Cannot accept baseline for an unrelated guild');
+  if (!guild || !isConfiguredGuildId(guild.id)) throw new Error('Cannot accept baseline for an unrelated guild');
   const previous = db.prepare('SELECT * FROM authority_baseline_epochs WHERE guild_id=? AND epoch_key=?').get(guild.id, epochKey);
   if (previous) return { alreadyAccepted: true, members: previous.members, roles: previous.roles, incidents: previous.incidents, acceptedAt: previous.accepted_at };
   const members = [...guild.members.cache.values()];
   const roles = [...guild.roles.cache.values()];
-  const unresolved = db.prepare("SELECT id,status FROM authority_incidents WHERE guild_id=? AND status IN ('pending','restore_pending','restore_failed','kept_manager')").all(guild.id);
+  const unresolved = db.prepare(
+    "SELECT id,status FROM authority_incidents WHERE guild_id=? AND status IN ('pending','restore_pending','restore_failed','kept_manager')"
+  ).all(guild.id);
   const now = Date.now();
   db.exec('BEGIN IMMEDIATE');
   try {
     for (const incident of unresolved) {
       db.prepare("UPDATE authority_incidents SET status='accepted_baseline',updated_at=?,decision_at=? WHERE id=?")
         .run(now, now, incident.id);
-      store.appendJournal(guild.id, Number(incident.id), 'owner_accepted_prior_state', guild.client.user.id,
-        { previousStatus: incident.status, reason: 'Owner requested a fresh OAI start. Historical drift is accepted without enforcement or notification.', cutoff: now }, now);
+      store.appendJournal(guild.id, Number(incident.id), 'owner_accepted_prior_state', guild.client.user?.id ?? null,
+        { previousStatus: incident.status, reason: 'Owner accepted OSI baseline cleanly.', cutoff: now }, now);
     }
     db.prepare('DELETE FROM authority_member_snapshots WHERE guild_id=?').run(guild.id);
     db.prepare('DELETE FROM authority_role_snapshots WHERE guild_id=?').run(guild.id);
@@ -348,42 +311,64 @@ export function acceptCurrentAuthorityBaseline(guild: Guild, { epochKey = 'owner
 }
 
 export async function initializeAuthorityIntegrity(guild: Guild) {
-  if (!guild || guild.id !== config.guildId) return null;
+  if (!guild || !isConfiguredGuildId(guild.id)) return null;
+  if (authorityIntegrityMode() === 'off') {
+    readyGuilds.delete(guild.id);
+    setAlertChannelId(null, guild.id);
+    console.info('[OSI] Disabled (OPUS_SECURITY_MODE/OPUS_AUTHORITY_MODE=off)');
+    return { disabled: true, baseline: false, added: 0, drift: 0, alertId: null, mode: 'off' };
+  }
   await guild.roles.fetch();
   await guild.members.fetch();
   const auditCount = Number(db.prepare('SELECT COUNT(*) AS count FROM authority_member_snapshots WHERE guild_id=?').get(guild.id)?.count ?? 0);
   const roleCount = Number(db.prepare('SELECT COUNT(*) AS count FROM authority_role_snapshots WHERE guild_id=?').get(guild.id)?.count ?? 0);
   const baseline = auditCount === 0 && roleCount === 0;
   if (!store.verifyJournal(guild.id)) throw new Error('Authority journal integrity check failed');
-  await ensureAlertChannel(guild);
+  await ensureSecurityAlertChannel(guild);
   if (existsSync(resetMarker)) {
-    const accepted = acceptCurrentAuthorityBaseline(guild);
+    const customEpoch = readFileSync(resetMarker, 'utf8').trim() || 'owner-accepted-20261121';
+    const accepted = acceptCurrentAuthorityBaseline(guild, { epochKey: customEpoch });
     unlinkSync(resetMarker);
     readyGuilds.add(guild.id);
-    console.info('[OAI] Fresh baseline accepted silently:', JSON.stringify({ ...accepted, mode: authorityIntegrityMode() }));
-    return { baseline: true, accepted, alertId, mode: authorityIntegrityMode() };
+    console.info('[OSI] Fresh baseline accepted silently:', JSON.stringify({ ...accepted, mode: authorityIntegrityMode() }));
+    return { baseline: true, accepted, alertId: getAlertChannelId(guild.id), mode: authorityIntegrityMode() };
   }
   for (const role of guild.roles.cache.values()) {
     const expected = roleSnapshot(guild.id, role.id);
+    const liveDef = serializeRoleDefinition(role);
     if (!expected) {
-      if (baseline) saveRoleSnapshot(role);
-      else {
-        const incident = await openRoleIncident(guild, role.id, 'role_created', null, roleDefinition(role), AuditLogEvent.RoleCreate);
-        await alert(guild, incident, { description: 'Untracked role appeared during downtime. Founder review required.' });
+      if (baseline) {
+        saveRoleSnapshot(role);
+      } else {
+        const audit = await fetchAuditActor(guild, AuditLogEvent.RoleCreate, role.id, { windowMs: 3600_000 });
+        if (audit.actorId && audit.actorId === guild.client.user?.id) {
+          saveRoleSnapshot(role);
+        } else {
+          const incident = await openRoleIncident(guild, role.id, 'role_created', null, liveDef, AuditLogEvent.RoleCreate);
+          await alert(guild, incident, { actorId: incident.executor_id, description: 'Untracked role appeared during downtime. Founder review required.' });
+        }
       }
-    } else if (JSON.stringify(expected) !== JSON.stringify(roleDefinition(role))) {
-      const incident = await openRoleIncident(guild, role.id, 'role_definition', expected, roleDefinition(role), AuditLogEvent.RoleUpdate);
-      await alert(guild, incident, { description: 'Role definition drift after downtime. Manual review required.' });
+    } else if (!sameRoleSecurityProps(expected, liveDef)) {
+      const incident = await openRoleIncident(guild, role.id, 'role_definition', expected, liveDef, AuditLogEvent.RoleUpdate);
+      await alert(guild, incident, { actorId: incident.executor_id, description: 'Role security definition drift after downtime. Manual review required.' });
+    } else if (expected.position !== liveDef.position) {
+      saveRoleSnapshot(role);
     }
   }
   if (!baseline) {
     for (const row of db.prepare('SELECT role_id,definition_json FROM authority_role_snapshots WHERE guild_id=?').all(guild.id)) {
       if (guild.roles.cache.has(String(row.role_id))) continue;
+      const audit = await fetchAuditActor(guild, AuditLogEvent.RoleDelete, String(row.role_id), { windowMs: 3600_000 });
+      if (audit.actorId && audit.actorId === guild.client.user?.id) {
+        db.prepare('DELETE FROM authority_role_snapshots WHERE guild_id=? AND role_id=?').run(guild.id, String(row.role_id));
+        continue;
+      }
       const incident = await openRoleIncident(guild, String(row.role_id), 'role_deleted', JSON.parse(String(row.definition_json)), null, AuditLogEvent.RoleDelete);
-      await alert(guild, incident, { description: 'A trusted role disappeared during downtime. Original role ID cannot be recovered.' });
+      await alert(guild, incident, { actorId: incident.executor_id, description: 'A trusted role disappeared during downtime. Original role ID cannot be recovered.' });
     }
   }
-  let added = 0, drift = 0;
+  let added = 0;
+  let drift = 0;
   for (const member of guild.members.cache.values()) {
     const actual = fromMember(member);
     const expected = getSnapshot(guild.id, member.id);
@@ -397,12 +382,13 @@ export async function initializeAuthorityIntegrity(guild: Guild) {
     }
   }
   readyGuilds.add(guild.id);
-  console.info('[OAI] Initialized', JSON.stringify({ baseline, added, drift, alertId, mode: authorityIntegrityMode() }));
-  return { baseline, added, drift, alertId };
+  console.info('[OSI] Initialized', JSON.stringify({ guildId: guild.id, baseline, added, drift, alertId: getAlertChannelId(guild.id), mode: authorityIntegrityMode() }));
+  return { baseline, added, drift, alertId: getAlertChannelId(guild.id), mode: authorityIntegrityMode() };
 }
 
 export async function evaluateMemberRoleUpdate(previous: GuildMember, member: GuildMember): Promise<void> {
-  if (member.guild.id !== config.guildId || !readyGuilds.has(member.guild.id)) return;
+  if (authorityIntegrityMode() === 'off' || !isConfiguredGuildId(member.guild?.id) || !readyGuilds.has(member.guild.id)) return;
+  if (isInternalMemberOp(member.guild.id, member.id)) return;
   const actual = fromMember(member);
   const expected = getSnapshot(member.guild.id, member.id);
   if (!expected) {
@@ -415,6 +401,7 @@ export async function evaluateMemberRoleUpdate(previous: GuildMember, member: Gu
   changes.add(key);
   try {
     await delay(900);
+    if (isInternalMemberOp(member.guild.id, member.id) || isMemberQuarantined(member.guild.id, member.id)) return;
     const fresh = await member.guild.members.fetch({ user: member.id, force: true, cache: true });
     const updated = fromMember(fresh);
     const trusted = getSnapshot(member.guild.id, member.id);
@@ -426,8 +413,8 @@ export async function evaluateMemberRoleUpdate(previous: GuildMember, member: Gu
       try {
         await store.autoRestore({
           incidentId: incident.id,
-          botId: member.guild.client.user.id,
-          restore: row => restoreMemberIncident(member.guild, row, member.guild.client.user.id)
+          botId: member.guild.client.user?.id ?? 'system',
+          restore: row => restoreMemberIncident(member.guild, row, member.guild.client.user?.id ?? 'system')
         });
         await alert(member.guild, store.get(incident.id), {
           actorId: incident.executor_id,
@@ -437,7 +424,7 @@ export async function evaluateMemberRoleUpdate(previous: GuildMember, member: Gu
       } catch (error) {
         await alert(member.guild, store.get(incident.id), {
           actorId: incident.executor_id,
-          description: 'Automatic restoration failed: ' + safe(error instanceof Error ? error.message : error, 500)
+          description: 'Automatic restoration failed: ' + safeOsiText(error instanceof Error ? error.message : error, 500)
         });
       }
     } else {
@@ -451,15 +438,9 @@ export async function evaluateMemberRoleUpdate(previous: GuildMember, member: Gu
   }
 }
 
-
-const restoringRoleIds = new Set();
-
 async function roleAuditActor(guild: Guild, roleId: string, action: AuditLogEvent) {
-  const audit = await guild.fetchAuditLogs({ type: action, limit: 12 }).catch(() => null);
-  const entry = [...(audit?.entries?.values?.() ?? [])].find(e =>
-    e.targetId === roleId && Math.abs(Number(e.createdTimestamp) - Date.now()) < 12000
-  );
-  return entry?.executorId ? { actorId: entry.executorId, auditId: entry.id } : { actorId: null, auditId: null };
+  const audit = await fetchAuditActor(guild, action, roleId, { windowMs: 12000 });
+  return { actorId: audit.actorId, auditId: audit.auditId };
 }
 
 async function restoreRoleDefinitionIncident(guild: Guild, incident: AuthorityIncident, actorId: string): Promise<{ verified: boolean }> {
@@ -471,8 +452,8 @@ async function restoreRoleDefinitionIncident(guild: Guild, incident: AuthorityIn
   if (!role || role.managed || role.position >= me.roles.highest.position) {
     throw new Error('The role cannot be restored due to Discord hierarchy or missing role');
   }
-  const current = roleDefinition(role);
-  if (JSON.stringify(current) !== JSON.stringify(incident.context.after)) {
+  const current = serializeRoleDefinition(role);
+  if (incident.context.after && !sameRoleSecurityProps(current, incident.context.after)) {
     throw new Error('Role configuration changed again; manual conflict resolution required');
   }
   restoringRoleIds.add(role.id);
@@ -482,33 +463,39 @@ async function restoreRoleDefinitionIncident(guild: Guild, incident: AuthorityIn
         "SELECT COUNT(*) AS n FROM authority_member_intents WHERE guild_id=? AND status='confirmed' AND (after_json LIKE ? OR before_json LIKE ?) AND created_at > ?"
       ).get(guild.id, '%"' + role.id + '"%', '%"' + role.id + '"%', incident.created_at);
       if (Number(rows?.n ?? 0) > 0) throw new Error('Later authorized operations depend on this new role');
-      await role.delete('Opus Authority Integrity incident #' + incident.id + ' restored by ' + actorId);
+      await role.delete('Opus Security Integrity incident #' + incident.id + ' restored by ' + actorId);
       db.prepare('DELETE FROM authority_role_snapshots WHERE guild_id=? AND role_id=?').run(guild.id, role.id);
       return { verified: !(await guild.roles.fetch(role.id).catch(() => null)) };
     }
     const before = incident.context.before;
     if (!before) throw new Error('Trusted role definition is missing');
-    if (before.position !== current.position) throw new Error('Position rollback requires Founder review of the entire hierarchy');
     await role.edit({
       name: before.name,
       permissions: BigInt(before.permissions),
       color: before.color,
       hoist: before.hoist,
       mentionable: before.mentionable,
-      reason: 'Opus Authority Integrity incident #' + incident.id + ' restored by ' + actorId
+      reason: 'Opus Security Integrity incident #' + incident.id + ' restored by ' + actorId
     });
     const verified = await guild.roles.fetch(role.id, { force: true }).catch(() => null);
-    return { verified: Boolean(verified && JSON.stringify(roleDefinition(verified)) === JSON.stringify(before)) };
+    return { verified: Boolean(verified && sameRoleSecurityProps(serializeRoleDefinition(verified), before)) };
   } finally {
     restoringRoleIds.delete(role.id);
   }
 }
 
-async function openRoleIncident(guild: Guild, roleId: string, kind: string, before: RoleDefinition | null, after: RoleDefinition | null, action: AuditLogEvent): Promise<AuthorityIncident> {
+async function openRoleIncident(
+  guild: Guild,
+  roleId: string,
+  kind: string,
+  before: RoleDefinition | null,
+  after: RoleDefinition | null,
+  action: AuditLogEvent
+): Promise<AuthorityIncident> {
   const audit = await roleAuditActor(guild, roleId, action);
   const involvedUserIds = db.prepare('SELECT member_id,roles_json FROM authority_member_snapshots WHERE guild_id=?').all(guild.id)
     .filter(row => JSON.parse(String(row.roles_json)).includes(roleId)).map(row => String(row.member_id));
-  const incident = store.open({
+  return store.open({
     guildId: guild.id,
     incidentKey: kind + ':' + roleId + ':' + Date.now(),
     level: 3,
@@ -525,52 +512,77 @@ async function openRoleIncident(guild: Guild, roleId: string, kind: string, befo
       actorAttribution: audit.actorId ? 'verified' : 'unknown'
     }
   });
-  return incident;
 }
 
 export async function evaluateRoleDefinitionCreate(role: Role): Promise<void> {
-  if (role.guild.id !== config.guildId || !readyGuilds.has(role.guild.id)) return;
-  if (restoringRoleIds.has(role.id) || roleSnapshot(role.guild.id, role.id)) return;
-  const incident = await openRoleIncident(role.guild, role.id, 'role_created', null, roleDefinition(role), AuditLogEvent.RoleCreate);
+  if (authorityIntegrityMode() === 'off' || !isConfiguredGuildId(role.guild?.id) || !readyGuilds.has(role.guild.id)) return;
+  if (restoringRoleIds.has(role.id) || isInternalRoleOp(role.id) || isInternalRoleOp('__creating__') || roleSnapshot(role.guild.id, role.id)) return;
+  const audit = await roleAuditActor(role.guild, role.id, AuditLogEvent.RoleCreate);
+  if (audit.actorId && audit.actorId === role.guild.client.user?.id) {
+    saveRoleSnapshot(role);
+    return;
+  }
+  const incident = await openRoleIncident(role.guild, role.id, 'role_created', null, serializeRoleDefinition(role), AuditLogEvent.RoleCreate);
   await alert(role.guild, incident, {
     actorId: incident.executor_id,
-    description: 'A role was created outside the recorded OAI authorization history.'
+    description: 'A role was created outside the recorded OSI authorization history.'
   });
 }
 
 export async function evaluateRoleDefinitionDelete(role: Pick<Role, 'guild' | 'id'>): Promise<void> {
-  if (role.guild.id !== config.guildId || !readyGuilds.has(role.guild.id)) return;
-  if (restoringRoleIds.has(role.id)) return;
+  if (authorityIntegrityMode() === 'off' || !isConfiguredGuildId(role.guild?.id) || !readyGuilds.has(role.guild.id)) return;
+  if (restoringRoleIds.has(role.id) || isInternalRoleOp(role.id)) return;
+  const audit = await roleAuditActor(role.guild, role.id, AuditLogEvent.RoleDelete);
+  if (audit.actorId && audit.actorId === role.guild.client.user?.id) {
+    db.prepare('DELETE FROM authority_role_snapshots WHERE guild_id=? AND role_id=?').run(role.guild.id, role.id);
+    return;
+  }
   const before = roleSnapshot(role.guild.id, role.id);
   const incident = await openRoleIncident(role.guild, role.id, 'role_deleted', before, null, AuditLogEvent.RoleDelete);
   await alert(role.guild, incident, {
     actorId: incident.executor_id,
-    description: 'A Discord role was deleted. The original role ID cannot be recreated; recovery requires Founder review.'
+    description: 'A Discord role was deleted outside Opus System.'
   });
 }
 
-export async function evaluateRoleDefinitionUpdate(previous: Role | null, role: Role, { source = 'live' }: { source?: string } = {}): Promise<void> {
-  if (role.guild.id !== config.guildId || !readyGuilds.has(role.guild.id)) return;
-  if (restoringRoleIds.has(role.id)) return;
+export async function evaluateRoleDefinitionUpdate(
+  previous: Role | null,
+  role: Role,
+  { source = 'live' }: { source?: string } = {}
+): Promise<void> {
+  if (authorityIntegrityMode() === 'off' || !isConfiguredGuildId(role.guild?.id) || !readyGuilds.has(role.guild.id)) return;
+  if (restoringRoleIds.has(role.id) || isInternalRoleOp(role.id)) return;
   const before = roleSnapshot(role.guild.id, role.id);
-  const after = roleDefinition(role);
+  const after = serializeRoleDefinition(role);
   if (!before) {
     await evaluateRoleDefinitionCreate(role);
     return;
   }
   if (JSON.stringify(before) === JSON.stringify(after)) return;
+  // Pure hierarchy position cascades caused by unrelated role creations/deletions are silently synced.
+  if (sameRoleSecurityProps(before, after)) {
+    saveRoleSnapshot(role);
+    return;
+  }
+  const audit = await roleAuditActor(role.guild, role.id, AuditLogEvent.RoleUpdate);
+  if (audit.actorId && audit.actorId === role.guild.client.user?.id) {
+    saveRoleSnapshot(role);
+    return;
+  }
   const unresolved = db.prepare(
     "SELECT 1 FROM authority_incidents WHERE guild_id=? AND target_id=? AND status IN ('pending','restore_pending','restore_failed') LIMIT 1"
   ).get(role.guild.id, role.id);
   if (unresolved) return;
   const incident = await openRoleIncident(role.guild, role.id, 'role_definition', before, after, AuditLogEvent.RoleUpdate);
-  const canAuto = source === 'live' && authorityIntegrityMode() === 'enforce' && before.position === after.position && !role.managed;
+  const me = role.guild.members.me ?? await role.guild.members.fetchMe().catch(() => null);
+  const belowBot = role.id === role.guild.id || (me ? role.position < me.roles.highest.position : false);
+  const canAuto = source === 'live' && authorityIntegrityMode() === 'enforce' && !role.managed && belowBot;
   if (canAuto) {
     try {
       await store.autoRestore({
         incidentId: incident.id,
-        botId: role.guild.client.user.id,
-        restore: row => restoreRoleDefinitionIncident(role.guild, row, role.guild.client.user.id)
+        botId: role.guild.client.user?.id ?? 'system',
+        restore: row => restoreRoleDefinitionIncident(role.guild, row, role.guild.client.user?.id ?? 'system')
       });
       await alert(role.guild, store.get(incident.id), {
         actorId: incident.executor_id,
@@ -581,7 +593,7 @@ export async function evaluateRoleDefinitionUpdate(previous: Role | null, role: 
     } catch (error) {
       await alert(role.guild, store.get(incident.id), {
         actorId: incident.executor_id,
-        description: 'Role restoration failed: ' + safe(error instanceof Error ? error.message : error, 500)
+        description: 'Role restoration failed: ' + safeOsiText(error instanceof Error ? error.message : error, 500)
       });
       return;
     }
@@ -592,18 +604,23 @@ export async function evaluateRoleDefinitionUpdate(previous: Role | null, role: 
   });
 }
 
-export async function notifyFounderOfManagerDecision(interaction: ButtonInteraction<'cached'>, incident: AuthorityIncident, outcome: AuthorityIncident, action: string): Promise<boolean> {
+export async function notifyFounderOfManagerDecision(
+  interaction: ButtonInteraction<'cached'>,
+  incident: AuthorityIncident,
+  outcome: AuthorityIncident,
+  action: string
+): Promise<boolean> {
   if (interaction.user.id === interaction.guild.ownerId) return false;
-  if (!interaction.member.roles.cache.has(config.roleBranches.manager)) return false;
+  if (!interaction.member.roles.cache.has(getGuildConfig(interaction.guildId).roleBranches.manager)) return false;
   if (!['keep', 'restore'].includes(action)) return false;
   const owner = await interaction.client.users.fetch(interaction.guild.ownerId).catch(() => null);
   if (!owner) {
-    console.warn('[OAI] Cannot notify Founder for incident #' + incident.id + ': user fetch failed');
+    console.warn('[OSI] Cannot notify Founder for incident #' + incident.id + ': user fetch failed');
     return false;
   }
   const result = action === 'keep' ? 'KEEP CHANGES' : 'RESTORE PREVIOUS STATE';
   const body = [
-    'Opus Authority Integrity — Manager decision',
+    'Opus Security Integrity — Manager decision',
     'Incident: #' + incident.id + ' | Level ' + incident.level,
     'Manager ID: ' + interaction.user.id,
     'Decision: ' + result,
@@ -615,19 +632,24 @@ export async function notifyFounderOfManagerDecision(interaction: ButtonInteract
     await owner.send({ content: body, allowedMentions: { parse: [] } });
     return true;
   } catch (error) {
-    console.warn('[OAI] Founder DM delivery failed for incident #' + incident.id + ':', error instanceof Error ? error.message : String(error));
+    console.warn('[OSI] Founder DM delivery failed for incident #' + incident.id + ':', error instanceof Error ? error.message : String(error));
     return false;
   }
 }
 
 export async function reviewAuthorityInteraction(interaction: ButtonInteraction<'cached'>): Promise<boolean> {
-  if (!interaction.isButton() || !interaction.customId.startsWith('oai:')) return false;
-  if (interaction.guildId !== config.guildId) return false;
-  if (!readyGuilds.has(interaction.guildId)) {
-    await interaction.reply({ content: 'Authority Integrity is not initialized. Review actions are disabled.', flags: MessageFlags.Ephemeral });
+  if (!interaction.isButton() || (!interaction.customId.startsWith('oai:') && !interaction.customId.startsWith('osi:'))) return false;
+  const [, action, rawId] = interaction.customId.split(':');
+  if (!['keep', 'restore', 'details'].includes(action ?? '')) return false;
+  if (!isConfiguredGuildId(interaction.guildId)) return false;
+  if (authorityIntegrityMode() === 'off') {
+    await interaction.reply({ content: 'Opus Security Integrity is temporarily disabled.', flags: MessageFlags.Ephemeral });
     return true;
   }
-  const [, action, rawId] = interaction.customId.split(':');
+  if (!readyGuilds.has(interaction.guildId)) {
+    await interaction.reply({ content: 'Opus Security Integrity is not initialized. Review actions are disabled.', flags: MessageFlags.Ephemeral });
+    return true;
+  }
   const id = Number(rawId);
   if (!Number.isSafeInteger(id) || id <= 0) return true;
   await interaction.deferReply({ flags: MessageFlags.Ephemeral });
@@ -650,7 +672,7 @@ export async function reviewAuthorityInteraction(interaction: ButtonInteraction<
   }
   try {
     const ownerId = interaction.guild.ownerId;
-    const isManager = interaction.member.roles.cache.has(config.roleBranches.manager);
+    const isManager = interaction.member.roles.cache.has(getGuildConfig(interaction.guildId).roleBranches.manager);
     if (isManager && interaction.user.id !== ownerId && incident.context.kind?.startsWith('role_') &&
         interaction.member.roles.cache.has(incident.target_id)) {
       throw new Error('Manager cannot review changes to a role they hold');
@@ -663,7 +685,7 @@ export async function reviewAuthorityInteraction(interaction: ButtonInteraction<
         const role = await interaction.guild.roles.fetch(incident.target_id).catch(() => null);
         if (incident.context.kind === 'role_deleted') {
           if (role) throw new Error('Deleted role has reappeared; manual verification required');
-        } else if (!role || JSON.stringify(roleDefinition(role)) !== JSON.stringify(incident.context.after)) {
+        } else if (!role || !incident.context.after || !sameRoleSecurityProps(serializeRoleDefinition(role), incident.context.after)) {
           throw new Error('Role definition changed after incident; cannot keep old snapshot');
         }
       } else {
@@ -677,9 +699,9 @@ export async function reviewAuthorityInteraction(interaction: ButtonInteraction<
       ownerId,
       actorIsManager: isManager,
       action: action === 'keep' ? 'keep' : 'restore',
-      restore: row => row.context.kind?.startsWith('role_') ?
-        restoreRoleDefinitionIncident(interaction.guild, row, interaction.user.id) :
-        restoreMemberIncident(interaction.guild, row, interaction.user.id)
+      restore: row => row.context.kind?.startsWith('role_')
+        ? restoreRoleDefinitionIncident(interaction.guild, row, interaction.user.id)
+        : restoreMemberIncident(interaction.guild, row, interaction.user.id)
     });
     if (action === 'keep') {
       if (incident.context.kind?.startsWith('role_')) {
@@ -692,8 +714,9 @@ export async function reviewAuthorityInteraction(interaction: ButtonInteraction<
     }
     await alert(interaction.guild, outcome, {
       actorId: interaction.user.id,
-      description: action === 'keep' ? 'Changes retained by reviewer. Founder may override a Manager approval.' :
-        'Role restoration verified. The previous decisions remain recorded.',
+      description: action === 'keep'
+        ? 'Changes retained by reviewer. Founder may override a Manager approval.'
+        : 'Role restoration verified. The previous decisions remain recorded.',
       buttons: action === 'keep'
     });
     await notifyFounderOfManagerDecision(interaction, incident, outcome, action);
@@ -704,21 +727,20 @@ export async function reviewAuthorityInteraction(interaction: ButtonInteraction<
         await syncMemberEmailOnRoleUpdate(targetMember).catch(() => {});
       }
     }
-    await interaction.editReply('Incident #' + id + ': ' + outcome.status);
+    await interaction.editReply('Incident #' + id + ' resolved: ' + outcome.status);
   } catch (error) {
-    await interaction.editReply('OAI: ' + safe(error instanceof Error ? error.message : error, 1200));
+    await interaction.editReply('OSI: ' + safeOsiText(error instanceof Error ? error.message : error, 1200));
   }
   return true;
 }
 
-
 export function registerAuthorityMemberJoin(member: GuildMember): void {
-  if (member.guild.id !== config.guildId || !readyGuilds.has(member.guild.id)) return;
+  if (authorityIntegrityMode() === 'off' || !isConfiguredGuildId(member.guild?.id) || !readyGuilds.has(member.guild.id)) return;
   putSnapshot(member.guild.id, member.id, fromMember(member));
 }
 
 export function registerAuthorityMemberDeparture(member: GuildMember | PartialGuildMember): void {
-  if (member.guild.id !== config.guildId || !readyGuilds.has(member.guild.id)) return;
+  if (authorityIntegrityMode() === 'off' || !isConfiguredGuildId(member.guild?.id) || !readyGuilds.has(member.guild.id)) return;
   const expected = getSnapshot(member.guild.id, member.id);
   if (!expected) return;
   db.prepare('INSERT INTO authority_member_departures(guild_id,member_id,roles_json,departed_at) VALUES (?,?,?,?)')
@@ -734,12 +756,13 @@ function outstandingIncident(guildId: string, targetId: string): boolean {
 }
 
 export async function sweepAuthorityIntegrity(guild: Guild) {
+  if (authorityIntegrityMode() === 'off') return { status: 'disabled', members: 0, roles: 0, drift: 0 };
   if (!guild || !readyGuilds.has(guild.id)) return { status: 'inactive' };
   const allRoles = await guild.roles.fetch();
   const allMembers = await guild.members.fetch();
   let drift = 0;
   for (const member of allMembers.values()) {
-    if (outstandingIncident(guild.id, member.id)) continue;
+    if (outstandingIncident(guild.id, member.id) || isMemberQuarantined(guild.id, member.id)) continue;
     const expected = getSnapshot(guild.id, member.id);
     const actual = fromMember(member);
     if (!expected) {
@@ -763,10 +786,13 @@ export async function sweepAuthorityIntegrity(guild: Guild) {
   for (const role of allRoles.values()) {
     if (outstandingIncident(guild.id, role.id)) continue;
     const expected = roleSnapshot(guild.id, role.id);
+    const liveDef = serializeRoleDefinition(role);
     if (!expected) await evaluateRoleDefinitionCreate(role);
-    else if (JSON.stringify(expected) !== JSON.stringify(roleDefinition(role))) {
+    else if (!sameRoleSecurityProps(expected, liveDef)) {
       await evaluateRoleDefinitionUpdate(null, role, { source: 'periodic' });
       drift++;
+    } else if (expected.position !== liveDef.position) {
+      saveRoleSnapshot(role);
     }
   }
   for (const row of db.prepare('SELECT role_id FROM authority_role_snapshots WHERE guild_id=?').all(guild.id)) {
@@ -779,16 +805,25 @@ export async function sweepAuthorityIntegrity(guild: Guild) {
 }
 
 export function startAuthorityMonitoring(client: Client): void {
+  if (authorityIntegrityMode() === 'off') {
+    if (monitor) {
+      clearInterval(monitor);
+      monitor = null;
+    }
+    return;
+  }
   if (monitor) return;
   monitor = setInterval(async () => {
-    const guild = client.guilds.cache.get(config.guildId);
-    if (!guild) return;
-    await sweepAuthorityIntegrity(guild).then(result => {
-      if (result.drift) console.warn('[OAI] Periodic drift detected:', JSON.stringify(result));
-    }).catch(error => console.error('[OAI] Periodic sweep failed:', error.message));
+    for (const guildId of configuredGuildIds()) {
+      const guild = client.guilds.cache.get(guildId);
+      if (!guild) continue;
+      await sweepAuthorityIntegrity(guild).then(result => {
+        if (result.drift) console.warn('[OSI] Periodic drift detected:', JSON.stringify({ guildId, ...result }));
+      }).catch(error => console.error('[OSI] Periodic sweep failed:', guildId, error instanceof Error ? error.message : String(error)));
+    }
   }, 5 * 60 * 1000);
   monitor.unref?.();
 }
 
 export const authorityDecisionStore = store;
-export const authorityIntegrityStatus = () => ({ connectedGuilds: [...readyGuilds], alertId });
+export const authorityIntegrityStatus = () => ({ connectedGuilds: [...readyGuilds], alertId: getAlertChannelId() });

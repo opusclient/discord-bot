@@ -12,8 +12,11 @@ process.env.OPUS_AUTHORITY_MODE = 'enforce';
 const { config } = await import('../src/config.js');
 const { db } = await import('../src/db.js');
 const {
+  authorityIntegrityMode,
+  authorityIntegrityStatus,
   withAuthorizedRoleMutation,
   initializeAuthorityIntegrity,
+  sweepAuthorityIntegrity,
   evaluateMemberRoleUpdate,
   authorityDecisionStore,
   acceptCurrentAuthorityBaseline,
@@ -264,6 +267,63 @@ test('Manager Keep notifies Founder; later Founder veto does not notify Manager'
     assert.equal(authorityDecisionStore.get(pending.id).status, 'founder_revoked');
     assert.equal(dms.length, 1);
     assert.ok(messages.every(item => JSON.stringify(item.allowedMentions) === '{"parse":[]}'));
+  } finally {
+    process.env.OPUS_AUTHORITY_MODE = oldMode;
+  }
+});
+
+test('OPUS_AUTHORITY_MODE=off disables scanning, alerts, review locks and sweeps while preserving role mutations', async () => {
+  const oldMode = process.env.OPUS_AUTHORITY_MODE;
+  const incidentCountBefore = db.prepare('SELECT COUNT(*) AS n FROM authority_incidents').get().n;
+  const pendingIncident = db.prepare(
+    "SELECT id FROM authority_incidents WHERE guild_id=? AND target_id=? AND status='pending' ORDER BY id DESC LIMIT 1"
+  ).get(config.guildId, human);
+  if (!pendingIncident) {
+    authorityDecisionStore.open({
+      guildId: config.guildId,
+      incidentKey: 'off-mode-pending-test:' + Date.now(),
+      level: 3,
+      targetId: human,
+      beforeRoles: [verified],
+      afterRoles: [verified, developer]
+    });
+  }
+  assert.equal(isMemberUnderAuthorityReview(config.guildId, human), true);
+
+  process.env.OPUS_AUTHORITY_MODE = 'off';
+  try {
+    assert.equal(authorityIntegrityMode(), 'off');
+    assert.equal(isMemberUnderAuthorityReview(config.guildId, human), false);
+    const { guild, member, messages } = fixture([verified]);
+    const init = await initializeAuthorityIntegrity(guild);
+    assert.deepEqual(init, { disabled: true, baseline: false, added: 0, drift: 0, alertId: null, mode: 'off' });
+    assert.equal(authorityIntegrityStatus().connectedGuilds.includes(guild.id), false);
+
+    const sweep = await sweepAuthorityIntegrity(guild);
+    assert.deepEqual(sweep, { status: 'disabled', members: 0, roles: 0, drift: 0 });
+
+    await member.roles.add(developer);
+    const incidentsBeforeOffEval = db.prepare('SELECT COUNT(*) AS n FROM authority_incidents').get().n;
+    await evaluateMemberRoleUpdate(null, member);
+    assert.equal(messages.length, 0);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM authority_incidents').get().n, incidentsBeforeOffEval);
+
+    const mutated = await withAuthorizedRoleMutation(member, {
+      action: 'remove',
+      roles: developer,
+      reason: 'Remove developer while OAI is off'
+    });
+    assert.equal(mutated.roles.cache.has(developer), false);
+
+    const replies = [];
+    const buttonHandled = await reviewAuthorityInteraction({
+      isButton: () => true,
+      customId: 'oai:keep:1',
+      guildId: guild.id,
+      reply: async payload => { replies.push(payload); }
+    });
+    assert.equal(buttonHandled, true);
+    assert.match(replies[0].content, /temporarily disabled/i);
   } finally {
     process.env.OPUS_AUTHORITY_MODE = oldMode;
   }

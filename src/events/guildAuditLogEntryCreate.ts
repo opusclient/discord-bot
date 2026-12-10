@@ -1,5 +1,6 @@
 import { AuditLogEvent, Events } from 'discord.js';
 import type { Guild, Client, GuildAuditLogsEntry } from 'discord.js';
+import { handleAuditLogSecurity } from '../services/osiAntiNuke.js';
 
 type TicketAuditEntry = {
   action: number;
@@ -11,7 +12,7 @@ type TicketAuditEntry = {
 
 
 import { getTicketByChannel } from '../db.js';
-import { config } from '../config.js';
+import { getGuildConfig, isConfiguredGuildId } from '../config.js';
 import { sendAuditLog } from '../services/auditlog.js';
 import { sendAutoModLog, sendModLog } from '../services/log.js';
 import { auditDestination, buildGuildAuditEmbed } from '../services/guildAuditEvents.js';
@@ -31,7 +32,7 @@ const ticketAuditActions = new Set([
 export function isTicketAuditEntry(entry: GuildAuditLogsEntry | null | undefined, guildId: string): boolean {
   const data = entry as unknown as TicketAuditEntry | null | undefined;
   if (!data || !ticketAuditActions.has(data.action as AuditLogEvent)) return false;
-  const categories = new Set(Object.values(config.tickets?.typeCategoryIds ?? {}).filter(Boolean));
+  const categories = new Set(Object.values(getGuildConfig(guildId).tickets?.typeCategoryIds ?? {}).filter(Boolean));
   const parentIds = [
     data?.target?.parentId,
     data?.target?.parent_id,
@@ -54,7 +55,9 @@ export const name = Events.GuildAuditLogEntryCreate;
 const processed=new Map<string, number>();
 
 export async function execute(entry: GuildAuditLogsEntry, guild: Guild, client: Client): Promise<void>{
-  if(!entry||!guild||guild.id!==config.guildId)return;
+  if(!entry||!guild||!isConfiguredGuildId(guild.id))return;
+  await handleAuditLogSecurity(entry, guild, client).catch(error =>
+    console.error('[OSI] Anti-Nuke audit evaluation failed:', entry.id, error instanceof Error ? error.message : String(error)));
   const key=entry.id??String(entry.action)+':'+String(entry.createdTimestamp)+':'+String(entry.targetId);
   if(processed.has(key))return;
   processed.set(key,Date.now());
@@ -64,7 +67,7 @@ export async function execute(entry: GuildAuditLogsEntry, guild: Guild, client: 
   }
   const destination: string=auditDestination(entry,{
     botId:client.user?.id ?? null,
-    muteRoleId:config.muteRoleId
+    muteRoleId:getGuildConfig(guild.id).muteRoleId
   });
   if(destination==='none'||isTicketAuditEntry(entry,guild.id))return;
   try{

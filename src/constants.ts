@@ -19,7 +19,9 @@ export const COLORS = {
 // Display metadata per case type.
 export const TYPE_META = {
   warn: { label: 'WARN', color: COLORS.warn },
+  unwarn: { label: 'UNWARN', color: COLORS.success },
   mute: { label: 'MUTE', color: COLORS.mute },
+  timeout: { label: 'TIMEOUT', color: COLORS.mute },
   unmute: { label: 'UNMUTE', color: COLORS.unmute },
   kick: { label: 'KICK', color: COLORS.kick },
   ban: { label: 'BAN', color: COLORS.ban },
@@ -34,9 +36,11 @@ export const CASE_STATUS = {
   active: { label: 'Active' },
   expired: { label: 'Expired' },
   removed: { label: 'Removed' },
+  revoked: { label: 'Revoked' },
 };
 
 export const MAX_MUTE_MS = 90 * 24 * 60 * 60 * 1000; // 90 days
+export const MAX_TIMEOUT_MS = 28 * 24 * 60 * 60 * 1000; // 28 days (Discord limit)
 export const MAX_BAN_MS = 365 * 24 * 60 * 60 * 1000; // 365 days
 
 export const HISTORY_PAGE_SIZE = 5;

@@ -1,4 +1,4 @@
-import { config } from '../config.js';
+import { getGuildConfig } from '../config.js';
 
 export type RoleBranches = {
   staff: string[];
@@ -19,6 +19,7 @@ export type RolePlanOptions = {
   toId?: string | null;
   owner?: boolean;
   ownerSelfIndependent?: boolean;
+  guildId?: string | null;
 };
 
 export type RolePlan = {
@@ -40,11 +41,11 @@ const asSet = (values: Iterable<string> | null | undefined): Set<string> => new 
 const difference = (a: Set<string>, b: Set<string>): string[] => [...a].filter(id => !b.has(id));
 const sameSet = (a: Set<string>, b: Set<string>): boolean => a.size === b.size && [...a].every(id => b.has(id));
 
-export function getRoleBranches(): RoleBranches {
-  const policy = config.roleBranches;
+export function getRoleBranches(guildId?: string | null): RoleBranches {
+  const policy = getGuildConfig(guildId).roleBranches;
   if (!policy || !Array.isArray(policy.staff) || !Array.isArray(policy.development) ||
       !Array.isArray(policy.specialties) || policy.staff.length !== 5 ||
-      policy.development.length !== 2 || policy.specialties.length !== 3) {
+      policy.development.length !== 2 || policy.specialties.length < 3 || policy.specialties.length > 4) {
     throw new Error('Role branch hierarchy is missing or incomplete');
   }
   const ids = [...policy.staff, ...policy.development, ...policy.specialties];
@@ -58,9 +59,15 @@ export function getRoleBranches(): RoleBranches {
   return policy;
 }
 
-export function roleFamily(id: string, policy: RoleBranches = getRoleBranches()): RoleFamily | null {
-  if (policy.staff.includes(id)) return 'staff';
-  if (policy.development.includes(id) || policy.specialties.includes(id)) return 'development';
+export function isBranchPingRoleId(id: string | null | undefined, guildId?: string | null): boolean {
+  const cfg = getGuildConfig(guildId);
+  return Boolean(id && id === cfg.staffPingRoleId);
+}
+
+export function roleFamily(id: string, policy?: RoleBranches, guildId?: string | null): RoleFamily | null {
+  const resolved = policy ?? getRoleBranches(guildId);
+  if (resolved.staff.includes(id)) return 'staff';
+  if (resolved.development.includes(id) || resolved.specialties.includes(id)) return 'development';
   return null;
 }
 
@@ -71,23 +78,24 @@ export function roleRank(id: string, policy: RoleBranches = getRoleBranches()): 
   return -1;
 }
 
-export function normalizeMemberRoles(current: Iterable<string>, { owner = false, scope = null }: { owner?: boolean; scope?: RoleFamily | 'independent' | null } = {}, policy: RoleBranches = getRoleBranches()): NormalizedRoles {
+export function normalizeMemberRoles(current: Iterable<string>, { owner = false, scope = null, guildId = null }: { owner?: boolean; scope?: RoleFamily | 'independent' | null; guildId?: string | null } = {}, policy: RoleBranches = getRoleBranches(guildId)): NormalizedRoles {
+  const cfg = getGuildConfig(guildId);
   const before = asSet(current);
   const next = asSet(current);
   if (owner) {
     return { roles: next, added: [], removed: [], changed: false };
   }
-  if (config.developmentAccessRoleId && next.has(config.developmentAccessRoleId) &&
+  if (cfg.developmentAccessRoleId && next.has(cfg.developmentAccessRoleId) &&
       [policy.founder, policy.manager, ...policy.development, ...policy.specialties].some(id => next.has(id))) {
-    next.delete(config.developmentAccessRoleId);
+    next.delete(cfg.developmentAccessRoleId);
   }
-  if (config.staffManagementRoleId && next.has(config.staffManagementRoleId) &&
+  if (cfg.staffManagementRoleId && next.has(cfg.staffManagementRoleId) &&
       ![policy.staff[2], ...policy.development].some(id => next.has(id))) {
-    next.delete(config.staffManagementRoleId);
+    next.delete(cfg.staffManagementRoleId);
   }
-  if (config.developmentManagementRoleId && next.has(config.developmentManagementRoleId) &&
+  if (cfg.developmentManagementRoleId && next.has(cfg.developmentManagementRoleId) &&
       !next.has(policy.manager)) {
-    next.delete(config.developmentManagementRoleId);
+    next.delete(cfg.developmentManagementRoleId);
   }
   const staffScope = scope === null || scope === 'staff';
   const developmentScope = scope === null || scope === 'development';
@@ -124,6 +132,10 @@ export function normalizeMemberRoles(current: Iterable<string>, { owner = false,
     const specialties = policy.specialties.filter(id => next.has(id));
     for (const id of specialties.slice(1)) next.delete(id);
   }
+  if (cfg.staffPingRoleId) {
+    if (policy.staff.some(id => next.has(id))) next.add(cfg.staffPingRoleId);
+    else next.delete(cfg.staffPingRoleId);
+  }
   return {
     roles: next,
     added: difference(next, before),
@@ -132,7 +144,8 @@ export function normalizeMemberRoles(current: Iterable<string>, { owner = false,
   };
 }
 
-export function planRoleChange(current: Iterable<string>, { mode, fromId = null, toId = null, owner = false, ownerSelfIndependent = false }: RolePlanOptions = {}, policy: RoleBranches = getRoleBranches()): RolePlan {
+export function planRoleChange(current: Iterable<string>, { mode, fromId = null, toId = null, owner = false, ownerSelfIndependent = false, guildId = null }: RolePlanOptions = {}, policy: RoleBranches = getRoleBranches(guildId)): RolePlan {
+  const cfg = getGuildConfig(guildId);
   const before = asSet(current);
   const permittedOwnerSelf = Boolean(owner && ownerSelfIndependent &&
     ['add', 'remove'].includes(mode ?? '') && !fromId && toId && roleFamily(toId, policy) === null);
@@ -150,25 +163,28 @@ export function planRoleChange(current: Iterable<string>, { mode, fromId = null,
 
   if (['promote', 'demote'].includes(mode ?? '') &&
       [fromId, toId].some(id => id &&
-        [config.staffManagementRoleId, config.developmentManagementRoleId].includes(id))) {
+        [cfg.staffManagementRoleId, cfg.developmentManagementRoleId].includes(id))) {
     throw new Error('Management delegation must be changed with /role add or /role remove.');
+  }
+  if (!permittedOwnerSelf && [fromId, toId].some(id => isBranchPingRoleId(id, guildId))) {
+    throw new Error('The Staff team ping role is synchronized automatically from branch ranks and cannot be assigned or removed manually.');
   }
   const fromFamily = fromId ? roleFamily(fromId, policy) : null;
   const toFamily = toId ? roleFamily(toId, policy) : null;
   const discordDeveloper = policy.specialties[2];
-  const redundantDevelopmentAccess = config.developmentAccessRoleId &&
-    toId === config.developmentAccessRoleId &&
+  const redundantDevelopmentAccess = cfg.developmentAccessRoleId &&
+    toId === cfg.developmentAccessRoleId &&
     ['promote', 'add'].includes(mode ?? '') &&
     [policy.founder, policy.manager, ...policy.development, ...policy.specialties]
       .some(id => before.has(id));
   if (redundantDevelopmentAccess) {
     throw new Error('This member already has Development access through their team role. Development Access is redundant.');
   }
-  if (mode === 'add' && toId === config.staffManagementRoleId &&
+  if (mode === 'add' && toId === cfg.staffManagementRoleId &&
       ![policy.staff[2], ...policy.development].some(id => before.has(id))) {
     throw new Error('Staff Management requires Adminstrator or an existing Development rank.');
   }
-  if (mode === 'add' && toId === config.developmentManagementRoleId &&
+  if (mode === 'add' && toId === cfg.developmentManagementRoleId &&
       !before.has(policy.manager)) {
     throw new Error('Development Management requires the Manager role; Principal Engineer already has its authority.');
   }
@@ -277,7 +293,7 @@ export function planRoleChange(current: Iterable<string>, { mode, fromId = null,
     }
   }
 
-  const normalized = normalizeMemberRoles(next, { owner: permittedOwnerSelf, scope: fromFamily ?? toFamily ?? 'independent' }, policy);
+  const normalized = normalizeMemberRoles(next, { owner: permittedOwnerSelf, scope: fromFamily ?? toFamily ?? 'independent', guildId }, policy);
   if (toId && ['add', 'promote', 'demote'].includes(mode ?? '') && !normalized.roles.has(toId ?? '')) {
     throw new Error('The requested role conflicts with the branch hierarchy or Manager exception.');
   }
@@ -295,27 +311,36 @@ export function planRoleChange(current: Iterable<string>, { mode, fromId = null,
   };
 }
 
-export function validateRoleBranchConfig(roles: ReadonlyMap<string, { id: string; name: string; managed: boolean }> & { find?: (predicate: (role: { id: string; name: string; managed: boolean }) => boolean) => { id: string; name: string; managed: boolean } | undefined }, policy: RoleBranches = getRoleBranches()): boolean {
-  const wanted = [
+export function validateRoleBranchConfig(roles: ReadonlyMap<string, { id: string; name: string; managed: boolean }> & { find?: (predicate: (role: { id: string; name: string; managed: boolean }) => boolean) => { id: string; name: string; managed: boolean } | undefined }, policy: RoleBranches = getRoleBranches(), guildId?: string | null): boolean {
+  const cfg = getGuildConfig(guildId);
+  const wanted: Array<[string, string, string[]?]> = [
     ['Founder', policy.founder],
     ['Manager', policy.manager],
-    ['Adminstrator', policy.staff[2]],
+    ['Administrator', policy.staff[2], ['Administrator', 'Adminstrator']],
     ['Moderator', policy.staff[3]],
     ['Support', policy.staff[4]],
     ['Principal Engineer', policy.principal],
     ['Developer', policy.developer],
     ['Backend Developer', policy.specialties[0]],
     ['Frontend Developer', policy.specialties[1]],
-    ['Discord Developer', policy.specialties[2]]
+    ['Discord Developer', policy.specialties[2]],
+    ...(policy.specialties[3] ? [['Client Developer', policy.specialties[3]] as [string, string]] : []),
   ];
-  for (const [name, id] of wanted) {
+  for (const [name, id, aliases] of wanted) {
     const role = roles.get?.(id) ?? roles.find?.(role => role.id === id);
-    if (!role || role.name !== name) throw new Error('Role hierarchy mismatch: ' + name);
+    const validNames = aliases ?? [name];
+    if (!role || !validNames.includes(role.name)) throw new Error('Role hierarchy mismatch: ' + name);
   }
   const ranks = [...policy.staff, ...policy.development];
   if (!ranks.every(id => {
     const r = roles.get?.(id) ?? roles.find?.(x => x.id === id);
     return r && !r.managed;
   })) throw new Error('Missing or managed ranked role');
+  if (cfg.staffPingRoleId) {
+    const role = roles.get?.(cfg.staffPingRoleId) ?? roles.find?.(r => r.id === cfg.staffPingRoleId);
+    if (!role || role.name !== 'Staff' || role.managed) {
+      throw new Error('Role hierarchy mismatch: Staff');
+    }
+  }
   return true;
 }

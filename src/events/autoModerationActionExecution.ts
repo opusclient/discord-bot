@@ -1,6 +1,6 @@
 import type { Client, ClientEvents } from 'discord.js';
 import { Events, AutoModerationActionType } from 'discord.js';
-import { config } from '../config.js';
+import { isConfiguredGuildId } from '../config.js';
 import { COLORS } from '../constants.js';
 import { sendAutoModLog } from '../services/log.js';
 import { baseEmbed } from '../utils/embeds.js';
@@ -8,7 +8,7 @@ import { baseEmbed } from '../utils/embeds.js';
 export const name=Events.AutoModerationActionExecution;
 
 export async function execute(event: ClientEvents['autoModerationActionExecution'][0]){
-  if(!event||(event.guild?.id ?? (event as { guildId?: string }).guildId) !== config.guildId)return;
+  if(!event||!isConfiguredGuildId(event.guild?.id ?? (event as { guildId?: string }).guildId))return;
   const action={
     [AutoModerationActionType.BlockMessage]:'Message blocked',
     [AutoModerationActionType.SendAlertMessage]:'Alert sent',

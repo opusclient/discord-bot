@@ -1,4 +1,5 @@
 import { reviewAuthorityInteraction } from '../services/roleIntegrity.js';
+import { handleOsiButtonInteraction } from '../services/osiAntiNuke.js';
 import { Events, MessageFlags } from 'discord.js';
 import type { Interaction, Client, ButtonInteraction, ChatInputCommandInteraction } from 'discord.js';
 import type { V2Payload } from '../utils/embeds.js';
@@ -13,7 +14,7 @@ const permissionError = (error: unknown): string =>
 const actionPayload = (result: { error?: string; success?: string }): V2Payload =>
   result.error ? errorPayload(result.error) : successPayload(result.success ?? 'Action completed.');
 
-import { config } from '../config.js';
+import { configuredGuildIds } from '../config.js';
 import { errorPayload, successPayload, withVisibility } from '../utils/embeds.js';
 import { isConfiguredGuild } from '../utils/permissions.js';
 import { buildHelpPanel, parseHelpPanelId } from '../services/helpPanel.js';
@@ -76,9 +77,12 @@ export async function execute(interaction: Interaction, client: SystemClient): P
 
   if (!isConfiguredGuild(interaction.guildId)) {
     if (interaction.isRepliable()) {
-      const reason = config.guildId
-        ? `This bot only operates in the configured server (ID: ${config.guildId}).`
-        : 'Open config.json, set `guildId` to your server ID, then restart the bot.';
+      const configured = configuredGuildIds();
+      const reason = configured.length === 1
+        ? `This bot only operates in the configured server (ID: ${configured[0]}).`
+        : configured.length > 1
+          ? `This bot only operates in configured servers (${configured.join(', ')}).`
+          : 'Open config.json, set `guildId` to your server ID, then restart the bot.';
       await interaction
         .reply(withVisibility(
           errorPayload(reason, 'Bot not configured for this server'),
@@ -92,6 +96,7 @@ export async function execute(interaction: Interaction, client: SystemClient): P
   if (!interaction.inGuild()) return;
   const cached = interaction as Interaction<'cached'>;
   if (cached.isButton() && await reviewAuthorityInteraction(cached)) return;
+  if (cached.isButton() && await handleOsiButtonInteraction(cached)) return;
 
   if ((cached.isButton() || cached.isModalSubmit?.()) &&
       await handleDictateInteraction(cached)) return;

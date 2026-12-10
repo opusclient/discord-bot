@@ -25,9 +25,9 @@ assert.deepEqual(compiled, backend.map(file => file.replace(/^src\//, 'dist/').r
 const browser = inventory('web/dictate', '.ts');
 const browserCompiled = inventory('dist-web/dictate', '.js');
 assert.deepEqual(browserCompiled, browser.map(file => file.replace(/^web\/dictate\//, 'dist-web/dictate/').replace(/\.ts$/, '.js')));
-assert.equal(backend.length, 121);
+assert.equal(backend.length, 131);
 assert.equal(browser.length, 2);
-assert.equal(backend.filter(file => file.startsWith('src/commands/')).length, 28);
+assert.equal(backend.filter(file => file.startsWith('src/commands/')).length, 31);
 assert.equal(backend.filter(file => file.startsWith('src/events/')).length, 21);
 for (const file of ['editor.js', 'bootstrap.js']) {
   assert.deepEqual(
@@ -35,4 +35,4 @@ for (const file of ['editor.js', 'bootstrap.js']) {
     readFileSync(path.join(root, 'web', 'dictate', file))
   );
 }
-console.log(JSON.stringify({ backend: backend.length, browser: browser.length, commands: 28, events: 21, legacy: 0, buildMatchesSource: true }, null, 2));
+console.log(JSON.stringify({ backend: backend.length, browser: browser.length, commands: 31, events: 21, legacy: 0, buildMatchesSource: true }, null, 2));

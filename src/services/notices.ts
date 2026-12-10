@@ -1,21 +1,40 @@
 // Direct-message notices sent to members before enforced actions.
-import { config } from '../config.js';
+import { getGuildConfig } from '../config.js';
 import type { Guild, GuildMember, User } from 'discord.js';
 import { COLORS } from '../constants.js';
 import { baseEmbed } from '../utils/embeds.js';
 
 // DM before an enforced kick: explains the automatic action and offers a
 // rejoin link. Resolves to false when the DM could not be delivered.
-export async function sendKickNotice({ member, guild, caseNumber }: { member: GuildMember | User; guild: Guild; caseNumber: number }) {
-  const rejoinUrl = String(config.doNotType?.rejoinUrl ?? '').trim();
+export async function sendKickNotice({
+  member,
+  guild,
+  caseNumber,
+  mutedPerm = false,
+  muteCaseNumber = null,
+  reason = null,
+}: {
+  member: GuildMember | User;
+  guild: Guild;
+  caseNumber: number;
+  mutedPerm?: boolean;
+  muteCaseNumber?: number | null;
+  reason?: string | null;
+}) {
+  const rejoinUrl = String(getGuildConfig(guild.id).doNotType?.rejoinUrl ?? '').trim();
+  const actionLine = mutedPerm
+    ? `You were automatically **kicked and permanently muted** in **${guild.name}** for posting in the do-not-type honeypot channel (` +
+      `${muteCaseNumber ? `Mute Case #${muteCaseNumber}, ` : ''}Kick Case #${caseNumber}).`
+    : `You were automatically kicked from **${guild.name}** for posting in the do-not-type channel (Case #${caseNumber}).`;
   const description = [
-    `You were automatically kicked from **${guild.name}** for posting in the do-not-type channel (Case #${caseNumber}).`,
-    'That channel is a trap used to detect scripted or uncontrolled accounts - messages posted there are never allowed.',
+    actionLine,
+    reason ? `**Reason:** ${reason}` : null,
+    'That channel is a restricted security trap used to catch compromised or scripted accounts — messages posted there are never allowed.',
     '',
     rejoinUrl
-      ? `If this was unintentional, you are welcome to return using this link: ${rejoinUrl}`
-      : 'If this was unintentional, contact the staff team to be re-invited.',
-  ].join('\n');
+      ? `If this happened in error, secure your Discord account first, rejoin using ${rejoinUrl}, and open an appeal ticket in Support.`
+      : 'If this happened in error, secure your Discord account first, rejoin the server, and open an appeal ticket in Support.',
+  ].filter((line) => line !== null).join('\n');
 
   const embed = baseEmbed(COLORS.warn)
     .setTitle('Kick Notice')

@@ -1,6 +1,6 @@
 import type { Client, ClientEvents } from 'discord.js';
 import { Events } from 'discord.js';
-import { config } from '../config.js';
+import { getGuildConfig, isConfiguredGuildId } from '../config.js';
 import { getTicketByChannel } from '../db.js';
 import { handleDoNotType } from '../prefix/doNotType.js';
 import { processBoostSystemMessage } from '../services/boosts.js';
@@ -11,14 +11,15 @@ import { onProtectedLogMessageCreated } from '../services/logIntegrity.js';
 export const name = Events.MessageCreate;
 
 export async function execute(message: ClientEvents['messageCreate'][0], client: Client) {
-  if (!message.guild || message.guild.id !== config.guildId) return;
+  if (!message.guild || !isConfiguredGuildId(message.guild.id)) return;
+  const cfg = getGuildConfig(message.guild.id);
   void onProtectedLogMessageCreated(message).catch(error =>
     console.error('[log-integrity] Message archival failed:', error.message));
-  if (!message.author?.bot && message.channelId !== config.auditLogChannelId) {
+  if (!message.author?.bot && message.channelId !== cfg.auditLogChannelId) {
     void cacheDeletedMessageMedia(message);
   }
 
-  if (isBoostSystemMessage(message, config.boosts?.channelId)) {
+  if (isBoostSystemMessage(message, cfg.boosts?.channelId)) {
     await processBoostSystemMessage(message as import('discord.js').Message<true>).catch(error =>
       console.error('[boosts] Live event failed:', error.message)
     );
@@ -26,8 +27,8 @@ export async function execute(message: ClientEvents['messageCreate'][0], client:
   }
 
   if (
-    config.doNotType?.channelId &&
-    message.channelId === config.doNotType.channelId &&
+    cfg.doNotType?.channelId &&
+    message.channelId === cfg.doNotType.channelId &&
     message.author.id !== (client.user?.id ?? '')
   ) {
     await handleDoNotType(message as import('discord.js').Message<true>, client);

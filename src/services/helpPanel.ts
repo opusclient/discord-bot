@@ -39,7 +39,7 @@ const groups = {
       heading: 'ENFORCEMENT',
       title: 'Moderation Actions',
       description: 'Warn, restrict or remove members based on the server policy.',
-      commands: ['/warning', '/mute', '/unmute', '/kick', '/ban', '/unban', '/purge']
+      commands: ['/warning', '/unwarn', '/mute', '/unmute', '/timeout', '/kick', '/ban', '/unban', '/purge']
     },
     {
       heading: 'CASE MANAGEMENT',
@@ -53,7 +53,7 @@ const groups = {
       heading: 'ROLE OPERATIONS',
       title: 'Team Management',
       description: 'Grant and revoke roles, or move a member within the staff hierarchy.',
-      commands: ['/role add', '/role remove', '/promote', '/demote']
+      commands: ['/role add', '/role remove', '/role sync', '/promote', '/demote']
     },
     {
       heading: 'SELF-ROLE PANEL',
@@ -78,8 +78,8 @@ const groups = {
     {
       heading: 'RUNTIME',
       title: 'System Operations',
-      description: 'Manage the bot runtime and the server installation.',
-      commands: ['/install', '/setup', '/uninstall', '/restart']
+      description: 'Manage the bot runtime, OSI security guard, and server installation.',
+      commands: ['/install', '/setup', '/uninstall', '/restart', '/security status', '/security snapshot', '/security unquarantine', '/security restore']
     },
     {
       heading: 'TICKET ADMINISTRATION',

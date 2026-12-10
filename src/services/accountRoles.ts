@@ -1,15 +1,18 @@
 import { withAuthorizedRoleMutation } from './roleIntegrity.js';
-import { config } from '../config.js';
+import { getGuildConfig } from '../config.js';
 import type { Guild, GuildMember, Role } from 'discord.js';
 
-const ids = () => ({
-  verified: config.verifiedRoleId,
-  unlinked: config.unlinkedRoleId,
-  linked: config.linkedRoleId
-});
+const ids = (guildId?: string | null) => {
+  const cfg = getGuildConfig(guildId);
+  return {
+    verified: cfg.verifiedRoleId,
+    unlinked: cfg.unlinkedRoleId,
+    linked: cfg.linkedRoleId
+  };
+};
 
 export async function getAccountRoles(guild: Guild): Promise<{ verified: Role; unlinked: Role; linked: Role }> {
-  const keys = ids();
+  const keys = ids(guild.id);
   if (!keys.verified || !keys.unlinked || !keys.linked) {
     throw new Error('Verified, Unlinked and Linked roles must be configured by Opus Manager.');
   }
@@ -71,7 +74,11 @@ export async function syncAccountLinkStatus(member: GuildMember, linked: boolean
 
 export async function reconcileVerifiedMembers(guild: Guild): Promise<number> {
   const roles = await getAccountRoles(guild);
-  const members = await guild.members.fetch();
+  const cachedSize = guild.members.cache?.size ?? 0;
+  const members =
+    cachedSize > 0 && typeof guild.memberCount === 'number' && cachedSize >= guild.memberCount
+      ? guild.members.cache
+      : await guild.members.fetch();
   let changed = 0;
   for (const member of members.values()) {
     if (member.user?.bot || !member.roles.cache.has(roles.verified.id)) continue;

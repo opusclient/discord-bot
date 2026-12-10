@@ -54,7 +54,7 @@ type RecoveryResult = {
   missing: string[];
 };
 
-import { config, updateFileConfig } from '../config.js';
+import { config, configuredGuildIds, getGuildConfig, isConfiguredGuildId, updateFileConfig } from '../config.js';
 import { sendChannelLog } from './log.js';
 import {
   archiveLogMessage, countArchived, countIncidents, filesForRecovery,
@@ -80,18 +80,21 @@ export function authorizeOwnerLogRemoval(channelId: string, messageIds: Iterable
 }
 let startupRunning = false;
 
-export function protectedLogChannelIds(): string[] {
+export function protectedLogChannelIds(guildId?: string | null): string[] {
+  const cfg = getGuildConfig(guildId);
   return [
-    config.auditLogChannelId,
-    config.modLogChannelId,
-    config.logChannels?.automodChannelId,
-    config.tickets?.logChannelId,
-    config.logChannels?.blacklistChannelId
+    cfg.auditLogChannelId,
+    cfg.modLogChannelId,
+    cfg.logChannels?.automodChannelId,
+    cfg.tickets?.logChannelId,
+    cfg.logChannels?.blacklistChannelId,
+    cfg.logChannels?.punishmentChannelId,
   ].filter(Boolean);
 }
 
-export function isProtectedLogChannel(channelId: string): boolean {
-  return protectedLogChannelIds().includes(channelId);
+export function isProtectedLogChannel(channelId: string, guildId?: string | null): boolean {
+  if (guildId) return protectedLogChannelIds(guildId).includes(channelId);
+  return configuredGuildIds().some(id => protectedLogChannelIds(id).includes(channelId));
 }
 
 export function isAuthorizedLogDeletion(actorId: string | null | undefined, ownerId: string | null | undefined): boolean {
@@ -174,10 +177,11 @@ async function reportIncident(guild: Guild, affectedChannelId: string, {
   title, text, severity = 0xd97361
 }: IncidentReportOptions = {}) {
   if (!guild) return null;
-  const destinations = protectedLogChannelIds().filter(id => id !== affectedChannelId);
-  const preferred = affectedChannelId === config.auditLogChannelId
-    ? [config.modLogChannelId, config.logChannels?.automodChannelId, config.tickets?.logChannelId]
-    : [config.auditLogChannelId, config.modLogChannelId, config.logChannels?.automodChannelId, config.tickets?.logChannelId];
+  const cfg = getGuildConfig(guild.id);
+  const destinations = protectedLogChannelIds(guild.id).filter(id => id !== affectedChannelId);
+  const preferred = affectedChannelId === cfg.auditLogChannelId
+    ? [cfg.modLogChannelId, cfg.logChannels?.automodChannelId, cfg.tickets?.logChannelId]
+    : [cfg.auditLogChannelId, cfg.modLogChannelId, cfg.logChannels?.automodChannelId, cfg.tickets?.logChannelId];
   const ids = [...new Set([...preferred, ...destinations])].filter(
     id => id && id !== affectedChannelId
   );
@@ -314,16 +318,16 @@ async function recoverRow(guild: Guild, row: LogMessageRow, {
 }
 
 export async function onProtectedLogMessageCreated(message: Message | PartialMessage) {
-  if (!message?.guild || message.guild.id !== config.guildId ||
-      !isProtectedLogChannel(message.channelId)) return null;
+  if (!message?.guild || !isConfiguredGuildId(message.guild.id) ||
+      !isProtectedLogChannel(message.channelId, message.guild.id)) return null;
   return archiveLogMessage(message);
 }
 
 export async function onProtectedLogMessageUpdated(oldMessage: Message | PartialMessage, newMessage: Message | PartialMessage) {
-  if (!newMessage?.guild || newMessage.guild.id !== config.guildId ||
-      !isProtectedLogChannel(newMessage.channelId)) return null;
+  if (!newMessage?.guild || !isConfiguredGuildId(newMessage.guild.id) ||
+      !isProtectedLogChannel(newMessage.channelId, newMessage.guild.id)) return null;
   await waitForLogArchive(newMessage.id);
-  const old = storedMessage(config.guildId, newMessage.channelId, newMessage.id);
+  const old = storedMessage(newMessage.guild.id, newMessage.channelId, newMessage.id);
   if (!old && oldMessage?.id) await archiveLogMessage(oldMessage).catch(() => {});
   return archiveLogMessage(newMessage);
 }
@@ -333,7 +337,7 @@ export async function onProtectedLogMessageDeleted(message: DeletionEventMessage
 }: { detectionTime?: number; actor?: DeletionIdentity | null; fromOffline?: boolean } = {}): Promise<boolean> {
   const guild = message?.guild;
   const channelId = message?.channelId ?? message?.channel?.id;
-  if (!guild || !channelId || guild.id !== config.guildId || !isProtectedLogChannel(channelId)) return false;
+  if (!guild || !channelId || !isConfiguredGuildId(guild.id) || !isProtectedLogChannel(channelId, guild.id)) return false;
   const messageId = message.id;
   const key = channelId + ':' + messageId;
   if (recentDeletes.has(key)) return true;
@@ -395,8 +399,8 @@ export async function onProtectedLogMessageDeleted(message: DeletionEventMessage
 }
 
 export async function onProtectedLogBulkDeleted(messages: ReadonlyCollection<string, Message | PartialMessage>, channel: GuildTextBasedChannel, client: Client): Promise<boolean> {
-  if (!channel?.guild || channel.guild.id !== config.guildId ||
-      !isProtectedLogChannel(channel.id)) return false;
+  if (!channel?.guild || !isConfiguredGuildId(channel.guild.id) ||
+      !isProtectedLogChannel(channel.id, channel.guild.id)) return false;
   const detectedAt = Date.now();
   const actor = await identifyLogDeletionActor(channel.guild, {
     type: AuditLogEvent.MessageBulkDelete,
@@ -410,12 +414,14 @@ export async function onProtectedLogBulkDeleted(messages: ReadonlyCollection<str
   return true;
 }
 
-function configChannelKey(channelId: string): string | null {
-  if (channelId === config.auditLogChannelId) return 'audit';
-  if (channelId === config.modLogChannelId) return 'moderation';
-  if (channelId === config.logChannels?.automodChannelId) return 'automod';
-  if (channelId === config.tickets?.logChannelId) return 'ticket';
-  if (channelId === config.logChannels?.blacklistChannelId) return 'legacyBlacklist';
+function configChannelKey(channelId: string, guildId?: string | null): string | null {
+  const cfg = getGuildConfig(guildId);
+  if (channelId === cfg.auditLogChannelId) return 'audit';
+  if (channelId === cfg.modLogChannelId) return 'moderation';
+  if (channelId === cfg.logChannels?.automodChannelId) return 'automod';
+  if (channelId === cfg.tickets?.logChannelId) return 'ticket';
+  if (channelId === cfg.logChannels?.blacklistChannelId) return 'legacyBlacklist';
+  if (channelId === cfg.logChannels?.punishmentChannelId) return 'punishment';
   return null;
 }
 
@@ -423,12 +429,12 @@ export async function onProtectedLogChannelDeleted(channel: GuildChannel | { id:
   actor = null, detectedAt = Date.now()
 }: { actor?: DeletionIdentity | null; detectedAt?: number } = {}): Promise<boolean> {
   const guild = channel?.guild;
-  if (!guild || guild.id !== config.guildId || !isProtectedLogChannel(channel.id)) return false;
+  if (!guild || !isConfiguredGuildId(guild.id) || !isProtectedLogChannel(channel.id, guild.id)) return false;
   if (channelLocks.has(channel.id)) return true;
   channelLocks.add(channel.id);
   try {
     const oldId = channel.id;
-    const kind = configChannelKey(oldId);
+    const kind = configChannelKey(oldId, guild.id);
     const snapshot = storedChannel(guild.id, oldId) ?? snapshotChannel(channel as GuildChannel, guild.id);
     const attribution = actor ?? await identifyLogDeletionActor(guild, {
       type: AuditLogEvent.ChannelDelete, targetId: oldId, detectedAt
@@ -474,17 +480,20 @@ export async function onProtectedLogChannelDeleted(channel: GuildChannel | { id:
       });
       return true;
     }
-    if (kind === 'audit') updateFileConfig({ auditLogChannelId: replacement.id });
-    if (kind === 'moderation') updateFileConfig({ modLogChannelId: replacement.id });
+    if (kind === 'audit') updateFileConfig({ auditLogChannelId: replacement.id }, guild.id);
+    if (kind === 'moderation') updateFileConfig({ modLogChannelId: replacement.id }, guild.id);
     if (kind === 'automod') updateFileConfig({
       logChannels: { automodChannelId: replacement.id }
-    });
+    }, guild.id);
     if (kind === 'ticket') updateFileConfig({
       tickets: { logChannelId: replacement.id }
-    });
+    }, guild.id);
     if (kind === 'legacyBlacklist') updateFileConfig({
       logChannels: { blacklistChannelId: replacement.id }
-    });
+    }, guild.id);
+    if (kind === 'punishment') updateFileConfig({
+      logChannels: { punishmentChannelId: replacement.id }
+    }, guild.id);
     snapshotChannel(replacement, guild.id);
     const items = listByChannel(guild.id, oldId).slice(0, recoveryCap);
     recordIncident({ channelId: oldId, type: 'channel_delete', occurredAt: detectedAt,
@@ -535,11 +544,11 @@ const deniedLogFlags: Array<keyof typeof PermissionsBitField.Flags> = [
 ];
 
 export async function enforceProtectedLogPermissions(guild: Guild, { dryRun = false }: { dryRun?: boolean } = {}) {
-  if (!guild || guild.id !== config.guildId) return [];
+  if (!guild || !isConfiguredGuildId(guild.id)) return [];
   const flags = deniedLogFlags.reduce((bits, name) =>
     bits | (PermissionsBitField.Flags[name] ?? 0n), 0n);
   const changes: Array<{ channelId: string; roleId: string; hadAllowedProtectedFlags: boolean }> = [];
-  for (const channelId of protectedLogChannelIds()) {
+  for (const channelId of protectedLogChannelIds(guild.id)) {
     const channel = guild.channels.cache.get(channelId) ??
       await guild.channels.fetch(channelId).catch(() => null);
     if (!channel || !('permissionOverwrites' in channel) || !channel.permissionOverwrites?.cache) continue;
@@ -628,45 +637,51 @@ export async function initializeLogIntegrity(client: Client, {
   if (startupRunning) return null;
   startupRunning = true;
   try {
-    const guild = client.guilds.cache.get(config.guildId);
-    if (!guild) return null;
-    const output = [];
-    const protectionChanges = await enforceProtectedLogPermissions(guild).catch(error => {
-      console.error('[log-integrity] Immediate permission enforcement failed:', (error instanceof Error ? error.message : String(error)));
-      return [];
-    });
-    for (const channelId of protectedLogChannelIds()) {
-      const channel = guild.channels.cache.get(channelId) ??
-        await guild.channels.fetch(channelId).catch(() => null);
-      if (!channel) {
-        if (ownerDeletedLogChannel(guild.id, channelId)) continue;
-        const stored = storedChannel(guild.id, channelId);
-        if (stored) {
-          await onProtectedLogChannelDeleted({
-            id: channelId, name: stored.name, guild
-          }, client);
-        } else {
-          console.error('[log-integrity] Protected channel missing without prior snapshot:', channelId);
+    const output: Array<{ channelId: string; count?: number; complete?: boolean; missing?: number; protected?: boolean }> = [];
+    let initializedAny = false;
+    for (const guildId of configuredGuildIds()) {
+      const guild = client.guilds.cache.get(guildId);
+      if (!guild) continue;
+      initializedAny = true;
+      const guildOutput: Array<{ channelId: string; count?: number; complete?: boolean; missing?: number; protected?: boolean }> = [];
+      const protectionChanges = await enforceProtectedLogPermissions(guild).catch(error => {
+        console.error('[log-integrity] Immediate permission enforcement failed:', guildId, (error instanceof Error ? error.message : String(error)));
+        return [];
+      });
+      for (const channelId of protectedLogChannelIds(guild.id)) {
+        const channel = guild.channels.cache.get(channelId) ??
+          await guild.channels.fetch(channelId).catch(() => null);
+        if (!channel) {
+          if (ownerDeletedLogChannel(guild.id, channelId)) continue;
+          const stored = storedChannel(guild.id, channelId);
+          if (stored) {
+            await onProtectedLogChannelDeleted({
+              id: channelId, name: stored.name, guild
+            }, client);
+          } else {
+            console.error('[log-integrity] Protected channel missing without prior snapshot:', channelId);
+          }
+          continue;
         }
-        continue;
+        if ('permissionOverwrites' in channel) snapshotChannel(channel as GuildChannel, guild.id);
+        if (backfill && channel.isTextBased() && 'messages' in channel) {
+          const result = await backfillChannel(guild, channel);
+          guildOutput.push({ channelId, ...result });
+        } else {
+          guildOutput.push({ channelId, protected: true });
+        }
       }
-      if ('permissionOverwrites' in channel) snapshotChannel(channel as GuildChannel, guild.id);
-      if (backfill && channel.isTextBased() && 'messages' in channel) {
-        const result = await backfillChannel(guild, channel);
-        output.push({ channelId, ...result });
-      } else {
-        output.push({ channelId, protected: true });
-      }
+      const permissions = await enforceProtectedLogPermissions(guild).catch(error => {
+        console.error('[log-integrity] Permission enforcement failed:', guildId, (error instanceof Error ? error.message : String(error)));
+        return [];
+      });
+      output.push(...guildOutput);
+      console.log('[log-integrity] Initialized:', JSON.stringify({
+        guildId: guild.id, channels: guildOutput, permissionChanges: protectionChanges.length + permissions.length,
+        archived: countArchived(guild.id), incidents: countIncidents(guild.id)
+      }));
     }
-    const permissions = await enforceProtectedLogPermissions(guild).catch(error => {
-      console.error('[log-integrity] Permission enforcement failed:', (error instanceof Error ? error.message : String(error)));
-      return [];
-    });
-    console.log('[log-integrity] Initialized:', JSON.stringify({
-      channels: output, permissionChanges: protectionChanges.length + permissions.length,
-      archived: countArchived(), incidents: countIncidents()
-    }));
-    return output;
+    return initializedAny ? output : null;
   } finally {
     startupRunning = false;
   }

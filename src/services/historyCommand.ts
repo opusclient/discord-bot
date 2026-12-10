@@ -1,18 +1,19 @@
 import { visibilityFlags } from '../utils/visibility.js';
 import type { ChatInputCommandInteraction, Client } from 'discord.js';
 import { MessageFlags, PermissionsBitField } from 'discord.js';
-import { config } from '../config.js';
+import { getGuildConfig } from '../config.js';
 import { HISTORY_PAGE_SIZE } from '../constants.js';
 import { listCases } from '../db.js';
 import { buildPunishmentsPayload, errorPayload, infoPayload, withVisibility } from '../utils/embeds.js';
 import { paginateInteraction } from '../utils/paginate.js';
 import { canSelfView, ensureModerator, selfViewDeniedText } from '../utils/permissions.js';
 
-const HISTORY_TYPES = ['all', 'warn', 'mute', 'kick', 'ban', 'unmute', 'unban', 'blacklisted', 'note'];
+const HISTORY_TYPES = ['all', 'warn', 'mute', 'timeout', 'kick', 'ban', 'unmute', 'unban', 'blacklisted', 'note'];
 export const TYPE_CHOICES = [
   { name: 'All types', value: 'all' },
   { name: 'Warnings', value: 'warn' },
   { name: 'Mutes', value: 'mute' },
+  { name: 'Timeouts', value: 'timeout' },
   { name: 'Kicks', value: 'kick' },
   { name: 'Bans', value: 'ban' },
   { name: 'Unmutes', value: 'unmute' },
@@ -30,13 +31,14 @@ export async function executeHistory(interaction: ChatInputCommandInteraction<'c
   // Inside the muted-commands channel a muted user may look up their own history
   // without any permission. Everywhere else, members with the Member role may
   // look up themselves; other users need a moderator.
+  const mutedCmdsId = getGuildConfig(interaction.guildId).mutedBotCmdsChannelId;
   const inMutedCmds = Boolean(
-    config.mutedBotCmdsChannelId && interaction.channelId === config.mutedBotCmdsChannelId,
+    mutedCmdsId && interaction.channelId === mutedCmdsId,
   );
 
   if (lookingUpSelf) {
     if (!canSelfView(interaction.member) && !inMutedCmds) {
-      await interaction.editReply(withVisibility(errorPayload(selfViewDeniedText(), 'Lookup denied'), visibilityFlags(interaction)));
+      await interaction.editReply(withVisibility(errorPayload(selfViewDeniedText(interaction.guildId), 'Lookup denied'), visibilityFlags(interaction)));
       return;
     }
   } else if (!(await ensureModerator(interaction, PermissionsBitField.Flags.ManageMessages, 'Manage Messages'))) {

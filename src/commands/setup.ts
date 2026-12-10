@@ -1,7 +1,7 @@
 import type { ChatInputCommandInteraction, Client } from 'discord.js';
 import { visibilityFlags } from '../utils/visibility.js';
 import { PermissionsBitField, SlashCommandBuilder } from 'discord.js';
-import { config } from '../config.js';
+import { getGuildConfig } from '../config.js';
 import { ensureMuteRole, applyMuteOverwritesAll } from '../services/mutes.js';
 import { successPayload, withVisibility } from '../utils/embeds.js';
 import { ensureBotPermissions, ensureBotController } from '../utils/permissions.js';
@@ -17,7 +17,8 @@ export async function execute(interaction: ChatInputCommandInteraction<'cached'>
   if (!(await ensureBotController(interaction))) return;
   if (!(await ensureBotPermissions(interaction, PermissionsBitField.Flags.ManageRoles, 'Manage Roles'))) return;
 
-  if (config.serverManagedByOpusManager) {
+  const cfg = getGuildConfig(interaction.guildId);
+  if (cfg.serverManagedByOpusManager) {
     await interaction.editReply(withVisibility(
       successPayload(
         'Server roles, categories and permissions are managed by Opus Manager.\nUse `/install` to refresh Opus System panels without changing server permissions.',
@@ -37,8 +38,8 @@ export async function execute(interaction: ChatInputCommandInteraction<'cached'>
     'Restrictions synchronized across channels.',
     `**Muted role:** <@&${role.id}>`,
     `**Channels updated:** **${ok}**${failed ? ` (${failed} failed)` : ''}`,
-    config.modLogChannelId
-      ? `**Mod log channel:** <#${config.modLogChannelId}>`
+    cfg.modLogChannelId
+      ? `**Mod log channel:** <#${cfg.modLogChannelId}>`
       : '**Mod log channel:** Not set (add `modLogChannelId` to `config.json`)',
     'New channels are automatically restricted. If the Muted role is deleted, the bot recreates it on the next mute.',
   ];

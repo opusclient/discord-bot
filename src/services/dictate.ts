@@ -15,7 +15,7 @@ import {
   TextInputBuilder,
   TextInputStyle
 } from 'discord.js';
-import { config } from '../config.js';
+import { getGuildConfig, isConfiguredGuildId } from '../config.js';
 import type {
   ButtonInteraction,
   ModalSubmitInteraction,
@@ -77,9 +77,9 @@ function rolesOf(member: RoleSource): Set<string> {
 }
 
 export function canDictate(interaction: DictateAccess | null | undefined): boolean {
-  if (!interaction?.guildId || interaction.guildId !== config.guildId) return false;
+  if (!interaction?.guildId || !isConfiguredGuildId(interaction.guildId)) return false;
   if (interaction.user?.id === interaction.guild?.ownerId) return true;
-  const permitted = (config.roleBranches?.staff || []).slice(0, 3);
+  const permitted = (getGuildConfig(interaction.guildId).roleBranches?.staff || []).slice(0, 3);
   return permitted.some(id => rolesOf(interaction.member).has(id));
 }
 
@@ -248,9 +248,9 @@ export function validateDictateDraft(draft: DictateDraft | null | undefined): st
   return null;
 }
 
-export function buildDictateMessage(draft: DictateDraft) {
+export function buildDictateMessage(draft: DictateDraft, guildId?: string | null) {
   const users = [...new Set([...draft.content.matchAll(/<@!?(\d{16,23})>/g)].map(match => match[1]))].slice(0, 100);
-  const roles = [...new Set([...draft.content.matchAll(/<@&(\d{16,23})>/g)].map(match => match[1]))].filter(id => id !== config.guildId).slice(0, 100);
+  const roles = [...new Set([...draft.content.matchAll(/<@&(\d{16,23})>/g)].map(match => match[1]))].filter(id => id !== (guildId ?? getGuildConfig().guildId)).slice(0, 100);
   const allowedMentions = { parse: [], users, roles, repliedUser: false };
   if (draft.format === 'text') {
     return { content: draft.content || null, allowedMentions };
@@ -303,8 +303,9 @@ async function getTarget(interaction: DictateInteraction, draft: DictateDraft): 
       !channel.permissionsFor(bot)?.has(PermissionsBitField.Flags.ViewChannel)) {
     return { error: 'Opus System cannot send messages to that channel.' };
   }
-  if ([config.auditLogChannelId, config.modLogChannelId, config.logChannels?.automodChannelId,
-    config.logChannels?.blacklistChannelId, config.tickets?.logChannelId].includes(channel.id)) {
+  const cfg = getGuildConfig(interaction.guildId);
+  if ([cfg.auditLogChannelId, cfg.modLogChannelId, cfg.logChannels?.automodChannelId,
+    cfg.logChannels?.blacklistChannelId, cfg.logChannels?.punishmentChannelId, cfg.tickets?.logChannelId].filter(Boolean).includes(channel.id)) {
     return { error: 'System log channels cannot be used as a /dictate destination.' };
   }
   return { channel: channel as TextChannel };

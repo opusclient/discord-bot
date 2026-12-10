@@ -1,172 +1,367 @@
-// Server stats message: a "Server Report" embed kept fresh in config.serverStatsChannelId.
-// Sections: Members (all/humans/bots), Online (live presence counts) and Server (boosts/channels/roles/created).
-// Optionally keeps a voice channel (config.serverStatsVoiceChannelId) named "All Members: N".
-import { GatewayIntentBits, IntentsBitField, MessageFlags } from 'discord.js';
-import { config } from '../config.js';
-import type { Guild, Client } from 'discord.js';
-
-type ServerStats = { total: number; humans: number; bots: number; hasPresence: boolean; online: number; idle: number; dnd: number; offline: number; boosts: number; boostTier: number; textChannels: number; voiceChannels: number; roles: number; createdAt: string };
-import { COLORS } from '../constants.js';
-import { getInstallMessage, setInstallMessage } from '../db.js';
+// Server status message: a "Server Status" Components V2 panel kept fresh in config.serverStatsChannelId.
+// Monitors real host server resources and core backend infrastructure (Opus Backend Go, Internal API, PostgreSQL, Edge Tunnel).
+import { execFile } from 'node:child_process';
+import { readFileSync, statfsSync } from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import { promisify } from 'node:util';
+import type { Client, Guild } from 'discord.js';
+import { configuredGuildIds, getGuildConfig } from '../config.js';
 import { developerCreditLine } from '../utils/credit.js';
-import { baseEmbed } from '../utils/embeds.js';
+import {
+  HEALTH_INDICATOR,
+  type HealthState,
+  type V2Payload,
+  buildV2Payload,
+  metricHealthState,
+  rel,
+  resolveOverallHealth,
+  ts,
+} from '../utils/embeds.js';
+import { createCpuSampler, formatBytes, formatUptime, upsertV2InstallPanel } from './status.js';
+import { probeHttpTarget } from './webstatus.js';
 
 export const SERVER_STATS_MESSAGE_KEY = 'server_stats';
 export const SERVER_STATS_REFRESH_MS = 60_000;
+const DEFAULT_TCP_TIMEOUT_MS = 2_000;
+const DEFAULT_HTTP_TIMEOUT_MS = 2_500;
+const DEFAULT_SYSTEMD_TIMEOUT_MS = 1_500;
 
-// Discord allows only 2 channel-name edits per 10 minutes per channel - throttle hard.
-const VOICE_RENAME_COOLDOWN_MS = 10 * 60_000;
-let lastVoiceSyncAt = 0;
+const execFileAsync = promisify(execFile);
+const sampleHostCpu = createCpuSampler();
 
-const section = (title: string, lines: string[]): string => `**${title}**\n\`\`\`\n${lines.join('\n')}\n\`\`\``;
+export type ServiceState = HealthState;
 
-// ---------- Counting ----------
+export type InfraServiceStatus = {
+  label: string;
+  state: ServiceState;
+  detail: string;
+};
 
-async function collectMemberStats(guild: Guild, hasPresenceIntent: boolean) {
-  // Fetch the full member list so the numbers do not depend on the gateway cache.
-  const members = await guild.members.fetch().catch(() => null);
-  const list = members ?? guild.members.cache;
-  if (!list.size) return null;
+export type TcpProbeResult = {
+  ok: boolean;
+  latencyMs: number | null;
+  error?: string;
+};
 
-  let humans = 0;
-  let bots = 0;
-  for (const member of list.values()) {
-    if (member.user.bot) bots++;
-    else humans++;
+export type TcpProbeFn = (host: string, port: number, timeoutMs?: number) => Promise<TcpProbeResult>;
+export type FetchLike = typeof fetch;
+export type SystemdProbeFn = (unit: string) => Promise<InfraServiceStatus | null>;
+
+export type HostResourcesSnapshot = {
+  platform: string;
+  arch: string;
+  cores: number;
+  uptimeSeconds: number;
+  cpuPercent: number;
+  loadAvg: [number, number, number];
+  memUsedBytes: number;
+  memTotalBytes: number;
+  diskUsedBytes: number | null;
+  diskTotalBytes: number | null;
+};
+
+export type ServerInfraSnapshot = {
+  host: HostResourcesSnapshot;
+  services: InfraServiceStatus[];
+  checkedAt: number;
+};
+
+type InfraProbeOptions = {
+  fetcher?: FetchLike;
+  tcpProbe?: TcpProbeFn;
+  systemdProbe?: SystemdProbeFn;
+  backendHealthUrl?: string;
+  internalApiHost?: string;
+  internalApiPort?: number;
+  postgresHost?: string;
+  postgresPort?: number;
+  tunnelUnit?: string;
+};
+
+function parsePositivePort(raw: string | undefined, fallback: number): number {
+  const n = Number(raw);
+  return Number.isInteger(n) && n > 0 && n <= 65535 ? n : fallback;
+}
+
+function sanitizeError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  const firstLine = raw.split(/\r?\n/)[0]?.trim() || 'Connection failed';
+  return firstLine.length > 72 ? `${firstLine.slice(0, 69)}...` : firstLine;
+}
+
+function readMemoryUsage(): { used: number; total: number } {
+  const total = os.totalmem();
+  const fallbackUsed = Math.max(0, total - os.freemem());
+  if (os.platform() !== 'linux') return { used: fallbackUsed, total };
+
+  try {
+    // MemAvailable excludes reclaimable Linux page cache so memory % matches real workload pressure.
+    const meminfo = readFileSync('/proc/meminfo', 'utf8');
+    const totalMatch = meminfo.match(/^MemTotal:\s+(\d+)\s+kB$/m);
+    const availMatch = meminfo.match(/^MemAvailable:\s+(\d+)\s+kB$/m);
+    if (totalMatch && availMatch) {
+      const memTotal = Number(totalMatch[1]) * 1024;
+      const memAvailable = Number(availMatch[1]) * 1024;
+      return { used: Math.max(0, memTotal - memAvailable), total: memTotal };
+    }
+  } catch {
+    // Fall back to os.freemem() when /proc/meminfo is unavailable.
   }
-
-  // Discord only sends presences for online/idle/dnd members - a missing presence is offline.
-  const status = { online: 0, idle: 0, dnd: 0, offline: 0 };
-  for (const member of list.values()) {
-    if (member.user.bot) continue; // statuses are reported for humans only
-    const state = guild.presences.cache.get(member.id)?.status ?? null;
-    if (state === 'online') status.online++;
-    else if (state === 'idle') status.idle++;
-    else if (state === 'dnd') status.dnd++;
-    else status.offline++;
-  }
-
-  return { total: list.size, humans, bots, hasPresence: hasPresenceIntent, ...status };
+  return { used: fallbackUsed, total };
 }
 
-// ---------- Card ----------
-
-export function buildServerStatsEmbed(stats: ServerStats) {
-  const onlineLines = stats.hasPresence
-    ? [`Online · ${stats.online}`, `Idle · ${stats.idle}`, `Do Not Disturb · ${stats.dnd}`, `Offline · ${stats.offline}`]
-    : ['Online · unavailable', 'Enable the Presence Intent in the Developer Portal for live counts.'];
-
-  const description = [
-    // Credit line is the first content line, right below the embed title.
-    developerCreditLine(),
-    section('[ • ] Members', [
-      `All Members · ${stats.total}`,
-      `Humans · ${stats.humans}`,
-      `Bots · ${stats.bots}`,
-    ]),
-    section('[ • ] Online', onlineLines),
-    section('[ • ] Server', [
-      `Boosts · ${stats.boosts} (Tier ${stats.boostTier})`,
-      `Channels · ${stats.textChannels} text · ${stats.voiceChannels} voice`,
-      `Roles · ${stats.roles}`,
-      `Created · ${stats.createdAt}`,
-    ]),
-  ]
-    .filter(Boolean)
-    .join('\n\n');
-
-  return baseEmbed(COLORS.info).setTitle('Server Report').setDescription(description);
-}
-
-export function buildServerStatsPayload(stats: ServerStats) {
-  return { embeds: [buildServerStatsEmbed(stats)] };
-}
-
-export async function collectServerStats(guild: Guild, client: Client | null = null): Promise<ServerStats | null> {
-  // Deterministic intent check instead of relying on whether some presence happens to be cached.
-  const hasPresenceIntent = client
-    ? new IntentsBitField(client.options.intents).has(GatewayIntentBits.GuildPresences)
-    : guild.presences.cache.size > 0;
-  const stats = await collectMemberStats(guild, hasPresenceIntent);
-  if (!stats) return null;
-  const boosts = guild.premiumSubscriptionCount ?? 0;
-  const boostTier = guild.premiumTier;
-  const textChannels = guild.channels.cache.filter((c) => c.isTextBased() && !c.isVoiceBased()).size;
-  const voiceChannels = guild.channels.cache.filter((c) => c.isVoiceBased()).size;
-  const roles = guild.roles.cache.size - 1; // excluding @everyone
-  const createdAt = guild.createdAt.toISOString().slice(0, 10);
-  return { ...stats, boosts, boostTier, textChannels, voiceChannels, roles, createdAt };
-}
-
-// Keeps the optional voice channel named "All Members: N" (heavily throttled).
-export async function syncMembersVoiceChannel(guild: Guild, total: number) {
-  const voiceId = config.serverStatsVoiceChannelId;
-  if (!voiceId) return;
-  const now = Date.now();
-  if (now - lastVoiceSyncAt < VOICE_RENAME_COOLDOWN_MS) return;
-  lastVoiceSyncAt = now;
-
-  const channel = await guild.channels.fetch(voiceId).catch(() => null);
-  if (!channel) {
-    console.warn(`[serverStats] All-Members voice channel ${voiceId} not found.`);
-    return;
-  }
-  const name = `All Members: ${total}`;
-  if ('setName' in channel && channel.name !== name) {
-    await channel.setName(name, 'Server stats sync').catch((err) =>
-      console.warn('[serverStats] Failed to rename the All-Members channel:', (err instanceof Error ? err.message : String(err))),
-    );
+function readRootDiskUsage(): { used: number; total: number } | null {
+  try {
+    const stats = statfsSync('/');
+    const total = stats.blocks * stats.bsize;
+    const free = stats.bfree * stats.bsize;
+    if (!Number.isFinite(total) || total <= 0) return null;
+    return { used: Math.max(0, total - free), total };
+  } catch {
+    return null;
   }
 }
 
-// Edits the stored stats message, or posts a new one when missing.
-export async function refreshServerStatsMessage(client: Client) {
-  const channelId = config.serverStatsChannelId;
+export function collectHostResources(): HostResourcesSnapshot {
+  const load = os.loadavg();
+  const mem = readMemoryUsage();
+  const disk = readRootDiskUsage();
+  return {
+    platform: os.platform(),
+    arch: os.arch(),
+    cores: os.cpus().length,
+    uptimeSeconds: os.uptime(),
+    cpuPercent: sampleHostCpu(),
+    loadAvg: [load[0] ?? 0, load[1] ?? 0, load[2] ?? 0],
+    memUsedBytes: mem.used,
+    memTotalBytes: mem.total,
+    diskUsedBytes: disk ? disk.used : null,
+    diskTotalBytes: disk ? disk.total : null,
+  };
+}
+
+/** Probe a local TCP socket to verify a daemon is accepting connections without exposing host/port. */
+export function probeTcpPort(
+  host: string,
+  port: number,
+  timeoutMs = DEFAULT_TCP_TIMEOUT_MS,
+): Promise<TcpProbeResult> {
+  return new Promise((resolve) => {
+    const startedAt = Date.now();
+    const socket = net.createConnection({ host, port });
+    let settled = false;
+
+    const finish = (result: TcpProbeResult) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(result);
+    };
+
+    socket.setTimeout(timeoutMs);
+    socket.once('connect', () => {
+      finish({ ok: true, latencyMs: Math.max(1, Date.now() - startedAt) });
+    });
+    socket.once('timeout', () => {
+      finish({ ok: false, latencyMs: null, error: 'Timeout' });
+    });
+    socket.once('error', (err: NodeJS.ErrnoException) => {
+      finish({ ok: false, latencyMs: null, error: err.code || sanitizeError(err) });
+    });
+  });
+}
+
+async function defaultSystemdProbe(unit: string): Promise<InfraServiceStatus | null> {
+  if (os.platform() !== 'linux') return null;
+  try {
+    const { stdout } = await execFileAsync('systemctl', ['is-active', unit], {
+      timeout: DEFAULT_SYSTEMD_TIMEOUT_MS,
+    });
+    const state = stdout.trim();
+    if (state === 'active') {
+      return { label: 'Edge Ingress (Tunnel)', state: 'online', detail: 'Online · Active' };
+    }
+    return { label: 'Edge Ingress (Tunnel)', state: 'degraded', detail: `Degraded · ${state || 'Unknown'}` };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT') return null;
+    const stdout = typeof (err as { stdout?: unknown })?.stdout === 'string'
+      ? (err as { stdout: string }).stdout.trim()
+      : '';
+    if (stdout === 'activating' || stdout === 'reloading') {
+      return { label: 'Edge Ingress (Tunnel)', state: 'degraded', detail: `Degraded · ${stdout}` };
+    }
+    return { label: 'Edge Ingress (Tunnel)', state: 'offline', detail: `Offline · ${stdout || 'Inactive'}` };
+  }
+}
+
+async function probeTcpService(
+  label: string,
+  host: string,
+  port: number,
+  tcpProbe: TcpProbeFn,
+): Promise<InfraServiceStatus> {
+  const result = await tcpProbe(host, port, DEFAULT_TCP_TIMEOUT_MS);
+  if (result.ok) {
+    return {
+      label,
+      state: 'online',
+      detail: `Online · Listening (${result.latencyMs ?? 1}ms)`,
+    };
+  }
+  return {
+    label,
+    state: 'offline',
+    detail: `Offline · ${result.error || 'Unreachable'}`,
+  };
+}
+
+/** Collect host telemetry and probe all essential backend infrastructure services concurrently. */
+export async function collectServerInfraSnapshot(
+  options: InfraProbeOptions = {},
+): Promise<ServerInfraSnapshot> {
+  const fetcher = options.fetcher ?? fetch;
+  const tcpProbe = options.tcpProbe ?? probeTcpPort;
+  const systemdProbe = options.systemdProbe ?? defaultSystemdProbe;
+
+  const backendHealthUrl =
+    options.backendHealthUrl ??
+    (process.env.OPUS_BACKEND_HEALTH_URL?.trim() || 'http://127.0.0.1:8787/api/health');
+  const internalApiHost = options.internalApiHost ?? '127.0.0.1';
+  const internalApiPort =
+    options.internalApiPort ?? parsePositivePort(process.env.OPUS_INTERNAL_API_PORT, 8795);
+  const postgresHost =
+    options.postgresHost ?? (process.env.OPUS_PG_HOST?.trim() || '127.0.0.1');
+  const postgresPort =
+    options.postgresPort ?? parsePositivePort(process.env.OPUS_PG_PORT, 5432);
+  const tunnelUnit = options.tunnelUnit ?? 'cloudflared';
+
+  const host = collectHostResources();
+  const [backendHttp, internalApi, postgres, tunnel] = await Promise.all([
+    probeHttpTarget(
+      { label: 'Opus Backend (Go)', url: backendHealthUrl },
+      { timeoutMs: DEFAULT_HTTP_TIMEOUT_MS, fetcher },
+    ),
+    probeTcpService('Opus Internal API', internalApiHost, internalApiPort, tcpProbe),
+    probeTcpService('PostgreSQL 17', postgresHost, postgresPort, tcpProbe),
+    systemdProbe(tunnelUnit),
+  ]);
+
+  const backendService: InfraServiceStatus =
+    backendHttp.state === 'online'
+      ? { label: backendHttp.label, state: 'online', detail: `Online · ${backendHttp.statusText} (${backendHttp.latencyMs}ms)` }
+      : backendHttp.state === 'degraded'
+        ? { label: backendHttp.label, state: 'degraded', detail: `Degraded · ${backendHttp.statusText} (${backendHttp.latencyMs}ms)` }
+        : { label: backendHttp.label, state: 'offline', detail: `Offline · ${backendHttp.error || backendHttp.statusText}` };
+
+  const services = [backendService, internalApi, postgres, ...(tunnel ? [tunnel] : [])];
+  return {
+    host,
+    services,
+    checkedAt: Date.now(),
+  };
+}
+
+function formatUsageLine(used: number, total: number): { text: string; pct: number } {
+  const pct = total > 0 ? Math.round((used / total) * 100) : 0;
+  return { text: `${formatBytes(used)} / ${formatBytes(total)} (${pct}%)`, pct };
+}
+
+export function buildServerStatsPayload(
+  snapshot: ServerInfraSnapshot,
+  { guild = null }: { guild?: Pick<Guild, 'iconURL'> | null } = {},
+): V2Payload {
+  const { host, services, checkedAt } = snapshot;
+  const overall = resolveOverallHealth(services.map((s) => s.state));
+  const indicator = HEALTH_INDICATOR[overall];
+  const onlineCount = services.filter((s) => s.state === 'online').length;
+
+  const cpuState = metricHealthState(host.cpuPercent, 75, 90);
+  const mem = formatUsageLine(host.memUsedBytes, host.memTotalBytes);
+  const memState = metricHealthState(mem.pct, 85, 95);
+  const disk =
+    host.diskUsedBytes !== null && host.diskTotalBytes !== null
+      ? formatUsageLine(host.diskUsedBytes, host.diskTotalBytes)
+      : null;
+  const diskState = disk ? metricHealthState(disk.pct, 80, 92) : null;
+
+  const serviceLines = services.map((s) => {
+    const dot = HEALTH_INDICATOR[s.state].dot;
+    return `${dot} **${s.label}**  ·  \`${s.detail}\``;
+  });
+
+  const resourceLines = [
+    `**Platform:** \`${host.platform} ${host.arch}\`  ·  **CPU Cores:** \`${host.cores}\`  ·  **OS Uptime:** \`${formatUptime(host.uptimeSeconds)}\``,
+    `${HEALTH_INDICATOR[cpuState].dot} **CPU Usage:** \`${host.cpuPercent.toFixed(2)}%\`  ·  **Load Avg:** \`${host.loadAvg.map((v) => v.toFixed(2)).join(' / ')}\` *(1m / 5m / 15m)*`,
+    `${HEALTH_INDICATOR[memState].dot} **Memory:** \`${mem.text}\``,
+    ...(disk && diskState ? [`${HEALTH_INDICATOR[diskState].dot} **Disk (/):** \`${disk.text}\``] : []),
+  ];
+
+  const credit = developerCreditLine();
+
+  return buildV2Payload({
+    color: indicator.color,
+    eyebrow: 'OPUS CLIENT  ·  INFRASTRUCTURE TELEMETRY',
+    title: 'Server Status',
+    subtitle: [
+      credit,
+      `${indicator.dot} **${indicator.summary}**  ·  \`${onlineCount}/${services.length}\` core services online`,
+    ]
+      .filter(Boolean)
+      .join('\n'),
+    thumbnailUrl: guild?.iconURL?.({ size: 256 }) ?? null,
+    divideBlocks: true,
+    blocks: [
+      ['-# CORE INFRASTRUCTURE', '### Backend & Data Layer', ...serviceLines].join('\n'),
+      ['-# HOST TELEMETRY', '### Compute & Storage', ...resourceLines].join('\n'),
+    ],
+    footer: `Last checked ${ts(checkedAt, 'f')} (${rel(checkedAt)})  ·  Auto-refresh 60s`,
+  });
+}
+
+async function refreshStatsForGuild(
+  client: Client,
+  guildId: string,
+  options: InfraProbeOptions = {},
+) {
+  const channelId = getGuildConfig(guildId).serverStatsChannelId;
   if (!channelId) return null;
 
-  const guild = client.guilds.cache.get(config.guildId);
+  const guild = client.guilds.cache.get(guildId);
   if (!guild) return null;
 
-  const channel = await guild.channels.fetch(channelId).catch(() => null);
-  if (!channel || !channel.isTextBased() || !('messages' in channel) || !('send' in channel)) {
-    console.warn(`[serverStats] server-stats channel ${channelId} not found or not text-based.`);
-    return null;
-  }
-
-  const stats = await collectServerStats(guild, client);
-  if (!stats) {
-    console.warn('[serverStats] Member list is not available yet.');
-    return null;
-  }
-
-  const payload = buildServerStatsPayload(stats);
-  const stored = getInstallMessage(guild.id, SERVER_STATS_MESSAGE_KEY);
-
-  if (stored?.message_id) {
-    const message = await channel.messages.fetch(stored.message_id).catch(() => null);
-    if (message && message.author.id === client.user?.id) {
-      // The old card was a Components V2 container. That flag can never be removed,
-      // so it is replaced once by the embed version instead of edited in place.
-      if (!message.flags.has(MessageFlags.IsComponentsV2)) {
-        await message.edit(payload).catch(() => {});
-        await syncMembersVoiceChannel(guild, stats.total).catch(() => {});
-        return message;
-      }
-      await message.delete().catch(() => null);
-    }
-  }
-
-  const sent = await channel.send(payload);
-  setInstallMessage(guild.id, SERVER_STATS_MESSAGE_KEY, channel.id, sent.id);
-  await syncMembersVoiceChannel(guild, stats.total).catch(() => {});
-  return sent;
+  const snapshot = await collectServerInfraSnapshot(options);
+  return upsertV2InstallPanel({
+    client,
+    guildId,
+    channelId,
+    messageKey: SERVER_STATS_MESSAGE_KEY,
+    payload: buildServerStatsPayload(snapshot, { guild }),
+    logTag: 'serverStats',
+  });
 }
 
-// Refreshes the card every minute (member counts move continuously).
+/** Edit the stored Server Report message, or post a new one when missing. */
+export async function refreshServerStatsMessage(
+  client: Client,
+  targetGuildId?: string | null,
+  options: InfraProbeOptions = {},
+) {
+  if (targetGuildId) return refreshStatsForGuild(client, targetGuildId, options);
+  let last = null;
+  for (const guildId of configuredGuildIds()) {
+    const updated = await refreshStatsForGuild(client, guildId, options);
+    if (updated) last = updated;
+  }
+  return last;
+}
+
+/** Refresh the infrastructure Server Report every minute. */
 export function startServerStatsLoop(client: Client): NodeJS.Timeout {
   return setInterval(() => {
     refreshServerStatsMessage(client).catch((err) =>
-      console.error('[serverStats] Refresh failed:', (err instanceof Error ? err.message : String(err))),
+      console.error('[serverStats] Refresh failed:', err instanceof Error ? err.message : String(err)),
     );
   }, SERVER_STATS_REFRESH_MS);
 }

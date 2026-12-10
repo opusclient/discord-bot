@@ -31,7 +31,7 @@ test('internal channels remove only the Muted overwrite', async () => {
   assert.equal(edited, 0);
 });
 
-test('regular channels continue receiving Muted restrictions', async () => {
+test('regular channels keep chat/command restrictions while inheriting reactions', async () => {
   let options = null;
   const channel = {
     id: 'public',
@@ -44,6 +44,26 @@ test('regular channels continue receiving Muted restrictions', async () => {
   };
   await applyMuteOverwrite(channel, role);
   assert.equal(options.SendMessages, false);
-  assert.equal(options.AddReactions, false);
+  assert.equal(options.AddReactions, null);
   assert.equal(options.SendMessagesInThreads, false);
+  assert.equal(options.UseApplicationCommands, false);
+});
+
+test('voice channels block Connect, Speak and Stream for Muted role', async () => {
+  let options = null;
+  const channel = {
+    id: 'voice-lounge',
+    parentId: '1566420576942170122',
+    isVoiceBased: () => true,
+    permissionOverwrites: {
+      cache: new Map(),
+      edit: async (_role, next) => { options = next; }
+    }
+  };
+  await applyMuteOverwrite(channel, role);
+  assert.equal(options.Connect, false);
+  assert.equal(options.Speak, false);
+  assert.equal(options.Stream, false);
+  assert.equal(options.SendMessages, false);
+  assert.equal(options.AddReactions, null);
 });

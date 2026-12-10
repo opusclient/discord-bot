@@ -10,12 +10,14 @@ const p = config.roleBranches;
 const [founder, manager, admin, moderator, support] = p.staff;
 const [pe, developer] = p.development;
 const [backend, frontend, discord] = p.specialties;
+const staffPing = config.staffPingRoleId;
 const verified = config.verifiedRoleId;
 const nameMap = new Map([
   [founder, 'Founder'],
   [manager, 'Manager'],
   [admin, 'Adminstrator'],
   [moderator, 'Moderator'],
+  [staffPing, 'Staff'],
   [support, 'Support'],
   [pe, 'Principal Engineer'],
   [developer, 'Developer'],
@@ -25,8 +27,9 @@ const nameMap = new Map([
   [verified, 'Verified']
 ]);
 const positions = new Map([
-  [founder, 21], [manager, 20], [admin, 13], [moderator, 12], [support, 11],
-  [pe, 19], [developer, 18], [backend, 17], [frontend, 16], [discord, 15],
+  [founder, 22], [manager, 21], [pe, 20], [developer, 19],
+  [backend, 18], [frontend, 17], [discord, 16],
+  [admin, 14], [moderator, 13], [staffPing, 12], [support, 11],
   [verified, 6]
 ]);
 
@@ -45,7 +48,7 @@ function setup(memberIds, { owner = false, failSet = false } = {}) {
       fetch: async () => roleCache
     },
     members: {
-      me: { roles: { highest: { position: 22 } } },
+      me: { roles: { highest: { position: 24 } } },
       fetch: async arg => typeof arg === 'object' && 'user' in arg
         ? member
         : new Map([[memberId, member]])
@@ -71,10 +74,10 @@ function setup(memberIds, { owner = false, failSet = false } = {}) {
 const same = (a, b) => assert.deepEqual(new Set(a), new Set(b));
 
 test('manual removal of Developer automatically strips unsupported developer specialties', async () => {
-  const fixture = setup([backend, frontend, moderator, verified]);
+  const fixture = setup([backend, frontend, moderator, staffPing, verified]);
   const result = await reconcileRoleBranches(fixture.member);
   assert.equal(result.status, 'corrected');
-  same(fixture.assigned.keys(), [moderator, verified]);
+  same(fixture.assigned.keys(), [moderator, staffPing, verified]);
   same(result.removed, [backend, frontend]);
   assert.equal(fixture.calls.length, 1);
 });
@@ -83,20 +86,21 @@ test('manual Manager assignment strips lower Staff ranks and incompatible develo
   const fixture = setup([manager, admin, moderator, pe, developer, backend, verified]);
   const result = await reconcileRoleBranches(fixture.member);
   assert.equal(result.status, 'corrected');
-  same(fixture.assigned.keys(), [manager, pe, verified]);
+  same(fixture.assigned.keys(), [manager, staffPing, pe, verified]);
   same(result.removed, [admin, moderator, developer, backend]);
+  same(result.added, [staffPing]);
 });
 
 test('Manager Developer branch can retain only one functional specialization', async () => {
-  const fixture = setup([manager, developer, backend, frontend, verified]);
+  const fixture = setup([manager, staffPing, developer, backend, frontend, verified]);
   const result = await reconcileRoleBranches(fixture.member);
   assert.equal(result.status, 'corrected');
-  same(fixture.assigned.keys(), [manager, developer, backend, verified]);
+  same(fixture.assigned.keys(), [manager, staffPing, developer, backend, verified]);
   same(result.removed, [frontend]);
 });
 
 test('manual role changes that are valid do not generate writes', async () => {
-  const fixture = setup([moderator, developer, frontend, verified]);
+  const fixture = setup([moderator, staffPing, developer, frontend, verified]);
   assert.equal((await reconcileRoleBranches(fixture.member)).status, 'unchanged');
   assert.equal(fixture.calls.length, 0);
 });
@@ -110,10 +114,10 @@ test('repeated member-update callbacks converge on one stable role state', async
 });
 
 test('bot role edits do not delete a parallel branch', async () => {
-  const fixture = setup([pe, developer, backend, support, verified]);
+  const fixture = setup([pe, developer, backend, support, staffPing, verified]);
   const result = await reconcileRoleBranches(fixture.member);
   assert.equal(result.status, 'corrected');
-  same(fixture.assigned.keys(), [pe, support, verified]);
+  same(fixture.assigned.keys(), [pe, support, staffPing, verified]);
   same(result.removed, [developer, backend]);
 });
 
@@ -137,25 +141,25 @@ test('startup reconciliation checks branch IDs and corrects manual role drift', 
 });
 
 test('manual Staff assignment to Discord Developer is immediately removed', async () => {
-  const fixture = setup([developer, discord, admin, moderator, verified]);
+  const fixture = setup([developer, discord, admin, moderator, staffPing, verified]);
   const result = await reconcileRoleBranches(fixture.member);
   assert.equal(result.status, 'corrected');
   same(fixture.assigned.keys(), [developer, discord, verified]);
-  same(result.removed, [admin, moderator]);
+  same(result.removed, [admin, moderator, staffPing]);
 });
 
 test('manually granted Discord Developer clears existing Manager while preserving Developer', async () => {
-  const fixture = setup([manager, developer, backend, discord, verified]);
+  const fixture = setup([manager, staffPing, developer, backend, discord, verified]);
   const result = await reconcileRoleBranches(fixture.member);
   assert.equal(result.status, 'corrected');
   same(fixture.assigned.keys(), [developer, backend, discord, verified]);
-  same(result.removed, [manager]);
+  same(result.removed, [manager, staffPing]);
 });
 
 test('ordinary Developer retains a Staff role and its own branch on manual updates', async () => {
-  const fixture = setup([developer, backend, moderator, verified]);
+  const fixture = setup([developer, backend, moderator, staffPing, verified]);
   const result = await reconcileRoleBranches(fixture.member);
   assert.equal(result.status, 'unchanged');
-  same(fixture.assigned.keys(), [developer, backend, moderator, verified]);
+  same(fixture.assigned.keys(), [developer, backend, moderator, staffPing, verified]);
   assert.equal(fixture.calls.length, 0);
 });

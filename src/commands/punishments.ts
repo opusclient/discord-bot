@@ -2,7 +2,7 @@ import type { ChatInputCommandInteraction, Client, GuildMember } from 'discord.j
 import { withAuthorizedRoleMutation } from '../services/roleIntegrity.js';
 import { visibilityFlags } from '../utils/visibility.js';
 import { PermissionsBitField, SlashCommandBuilder, escapeMarkdown } from 'discord.js';
-import { config } from '../config.js';
+import { getGuildConfig } from '../config.js';
 import {
   clearCaseRecord,
   clearUserCaseHistory,
@@ -11,6 +11,7 @@ import {
   listVisibleCases,
 } from '../db.js';
 import type { CaseRecord } from '../db.js';
+import { isMemberTimedOut } from '../services/mutes.js';
 import { sendBlacklistLog, sendModLog } from '../services/log.js';
 import { cancelCaseTimer } from '../services/scheduler.js';
 import { executeHistory, TYPE_CHOICES } from '../services/historyCommand.js';
@@ -29,6 +30,7 @@ import { canModerateMember, ensureBotPermissions, ensureModerator } from '../uti
 const CLEAR_TYPE_CHOICES = [
   { name: 'Warning', value: 'warn' },
   { name: 'Mute', value: 'mute' },
+  { name: 'Timeout', value: 'timeout' },
   { name: 'Ban', value: 'ban' },
   { name: 'Blacklist', value: 'blacklisted' },
 ];
@@ -54,6 +56,7 @@ async function liftActiveEnforcements(
 ): Promise<{ ok: true; lifted: string[] } | { ok: false }> {
   const activeCases = cases.filter(c => c.status === 'active');
   const activeMutes = activeCases.filter(c => c.type === 'mute');
+  const activeTimeouts = activeCases.filter(c => c.type === 'timeout');
   const activeBans = activeCases.filter(c => c.type === 'ban');
   const lifted: string[] = [];
 
@@ -62,14 +65,26 @@ async function liftActiveEnforcements(
       return { ok: false };
     }
     const member = targetMember ?? await interaction.guild.members.fetch(userId).catch(() => null);
-    if (member && config.muteRoleId && member.roles.cache.has(config.muteRoleId)) {
+    const muteRoleId = getGuildConfig(interaction.guildId).muteRoleId;
+    if (member && muteRoleId && member.roles.cache.has(muteRoleId)) {
       await withAuthorizedRoleMutation(member, {
         action: 'remove',
-        roles: config.muteRoleId,
+        roles: muteRoleId,
         reason: auditReason.slice(0, 512),
         actorId: interaction.user.id,
       });
       lifted.push('Mute role removed');
+    }
+  }
+
+  if (activeTimeouts.length) {
+    if (!(await ensureBotPermissions(interaction, PermissionsBitField.Flags.ModerateMembers, 'Moderate Members'))) {
+      return { ok: false };
+    }
+    const member = targetMember ?? await interaction.guild.members.fetch(userId).catch(() => null);
+    if (member && isMemberTimedOut(member)) {
+      await member.timeout(null, auditReason.slice(0, 512));
+      lifted.push('Native timeout removed');
     }
   }
 
@@ -85,7 +100,9 @@ async function liftActiveEnforcements(
   }
 
   for (const c of cases) cancelCaseTimer(c.id);
-  const nonEnforcedActive = activeCases.filter(c => c.type !== 'mute' && c.type !== 'ban').length;
+  const nonEnforcedActive = activeCases.filter(
+    c => c.type !== 'mute' && c.type !== 'timeout' && c.type !== 'ban',
+  ).length;
   if (nonEnforcedActive > 0) {
     lifted.push(`${nonEnforcedActive} active record(s) deactivated`);
   }
@@ -140,7 +157,7 @@ export async function execute(interaction: ChatInputCommandInteraction<'cached'>
     if (targetMember && !(await canModerateMember(interaction, targetMember))) return;
 
     const reason = rawReason || `Case #${number} cleared by staff`;
-    if (caseRow.status === 'active' && (caseRow.type === 'mute' || caseRow.type === 'ban')) {
+    if (caseRow.status === 'active' && (caseRow.type === 'mute' || caseRow.type === 'timeout' || caseRow.type === 'ban')) {
       const activeSameType = getActiveCases(interaction.guildId, caseRow.user_id, caseRow.type);
       if (activeSameType.length !== 1) {
         await interaction.editReply(withVisibility(

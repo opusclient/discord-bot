@@ -10,7 +10,7 @@ process.env.DB_PATH = join(dir, 'roles.sqlite');
 const { db } = await import('../src/db.js');
 const { getTeamRoleHistory } = await import('../src/services/teamRoleHistory.js');
 const { config } = await import('../src/config.js');
-const { parseUserList, executeRoleOperation, MAX_ROLE_TARGETS } = await import('../src/services/roleOperations.js');
+const { parseUserList, executeRoleOperation, targetRoleError, MAX_ROLE_TARGETS } = await import('../src/services/roleOperations.js');
 const { data: roleDefinition } = await import('../src/commands/role.js');
 const { data: promoteDefinition } = await import('../src/commands/promote.js');
 const { data: demoteDefinition } = await import('../src/commands/demote.js');
@@ -22,6 +22,7 @@ const tester = '1567868641255624734';
 const artist = '1568123522637766657';
 const verified = config.verifiedRoleId;
 const linked = config.linkedRoleId;
+const staffPing = config.staffPingRoleId;
 
 const ids = {
   first: '123456789012345678',
@@ -36,20 +37,21 @@ function role(id, name, position) {
 }
 
 const roleList = [
-  role(founder, 'Founder', 21),
-  role(manager, 'Manager', 20),
-  role(principal, 'Principal Engineer', 19),
-  role(developer, 'Developer', 18),
-  role(backend, 'Backend Developer', 17),
-  role(frontend, 'Frontend Developer', 16),
-  role(discord, 'Discord Developer', 15),
-  role(admin, 'Adminstrator', 13),
-  role(moderator, 'Moderator', 12),
-  role(support, 'Support', 11),
+  role(founder, 'Founder', 24),
+  role(manager, 'Manager', 23),
+  role(principal, 'Principal Engineer', 22),
+  role(developer, 'Developer', 21),
+  role(backend, 'Backend Developer', 19),
+  role(frontend, 'Frontend Developer', 18),
+  role(discord, 'Discord Developer', 17),
+  role(admin, 'Adminstrator', 15),
+  role(moderator, 'Moderator', 14),
+  role(staffPing, 'Staff', 13),
+  role(support, 'Support', 12),
   role(tester, 'Beta Tester', 7),
   role(artist, 'Artist', 8),
-  role(config.staffManagementRoleId, 'Staff Management', 9),
-  role(config.developmentManagementRoleId, 'Development Management', 10),
+  role(config.staffManagementRoleId, 'Staff Management', 10),
+  role(config.developmentManagementRoleId, 'Development Management', 11),
   role(verified, 'Verified', 6),
   role(linked, 'Linked', 2)
 ];
@@ -143,7 +145,7 @@ test('bulk parser supports IDs, mentions and deduplication', () => {
 
 test('promote and demote slash command requirements stay asymmetric', () => {
   const command = roleDefinition.toJSON();
-  assert.deepEqual(command.options.map(x => x.name), ['add', 'remove']);
+  assert.deepEqual(command.options.map(x => x.name), ['add', 'remove', 'sync']);
   const promote = promoteDefinition.toJSON();
   const demote = demoteDefinition.toJSON();
   assert.deepEqual(promote.options.map(x => x.name), ['users', 'to_role', 'from_role', 'reason']);
@@ -155,13 +157,13 @@ test('promote and demote slash command requirements stay asymmetric', () => {
 });
 
 test('Adminstrator with Moderator demoted to Support removes both and preserves Developer branch', async () => {
-  const user = makeMember(ids.first, [admin, moderator, developer, backend, verified]);
+  const user = makeMember(ids.first, [admin, moderator, staffPing, developer, backend, verified]);
   const { interaction } = makeInteraction('demote', ids.first, getRole(support), getRole(admin),
     new Map([[ids.first, user]]));
   const result = await executeRoleOperation(interaction, 'demote');
   assert.deepEqual(result.success, [ids.first]);
   assert.equal(user.calls.length, 1);
-  same(user.member.roles.cache.keys(), [support, developer, backend, verified]);
+  same(user.member.roles.cache.keys(), [support, staffPing, developer, backend, verified]);
   same(result.records[0].removedRoles.map(x => x.id), [admin, moderator]);
   assert.equal(result.records[0].historySaved, true);
   const saved = getTeamRoleHistory(config.guildId, ids.first);
@@ -180,23 +182,23 @@ test('Adminstrator with Moderator demoted to Support removes both and preserves 
 });
 
 test('Support promoted to Adminstrator removes the lower Staff roles while retaining Developer', async () => {
-  const user = makeMember(ids.first, [support, moderator, developer, frontend, linked]);
+  const user = makeMember(ids.first, [support, moderator, staffPing, developer, frontend, linked]);
   const { interaction } = makeInteraction('promote', ids.first, getRole(admin), getRole(moderator),
     new Map([[ids.first, user]]));
   const result = await executeRoleOperation(interaction, 'promote');
   assert.deepEqual(result.success, [ids.first]);
-  same(user.member.roles.cache.keys(), [admin, developer, frontend, linked]);
+  same(user.member.roles.cache.keys(), [admin, staffPing, developer, frontend, linked]);
   same(result.records[0].removedRoles.map(x => x.id), [support, moderator]);
   assert.match(resultText(user.member.user.sent[0]), /Roles removed \(2\)/);
 });
 
 test('PE demoted with no destination clears Developer and specialist roles, preserves Staff', async () => {
-  const user = makeMember(ids.first, [principal, developer, backend, moderator, verified]);
+  const user = makeMember(ids.first, [principal, developer, backend, moderator, staffPing, verified]);
   const { interaction } = makeInteraction('demote', ids.first, null, getRole(principal),
     new Map([[ids.first, user]]));
   const result = await executeRoleOperation(interaction, 'demote');
   assert.deepEqual(result.success, [ids.first]);
-  same(user.member.roles.cache.keys(), [moderator, verified]);
+  same(user.member.roles.cache.keys(), [moderator, staffPing, verified]);
   same(result.records[0].removedRoles.map(x => x.id), [principal, developer, backend]);
   assert.equal(result.records[0].regularMember, false);
   const text = resultText(user.member.user.sent[0]);
@@ -211,47 +213,49 @@ test('Developer demoted with no destination becomes regular while keeping accoun
   const result = await executeRoleOperation(interaction, 'demote');
   assert.deepEqual(result.success, [ids.first]);
   same(user.member.roles.cache.keys(), [verified, linked]);
+  same(result.records[0].removedRoles.map(x => x.id), [developer, backend]);
   assert.equal(result.records[0].regularMember, true);
   assert.match(resultText(user.member.user.sent[0]), /Regular Member/);
 });
 
 test('promote to PE without from cleans lower Development rank but not Staff', async () => {
-  const user = makeMember(ids.first, [developer, backend, admin, verified]);
+  const user = makeMember(ids.first, [developer, backend, admin, staffPing, verified]);
   const { interaction } = makeInteraction('promote', ids.first, getRole(principal), null,
     new Map([[ids.first, user]]));
   const result = await executeRoleOperation(interaction, 'promote');
   assert.deepEqual(result.success, [ids.first]);
-  same(user.member.roles.cache.keys(), [principal, admin, verified]);
+  same(user.member.roles.cache.keys(), [principal, admin, staffPing, verified]);
   same(result.records[0].removedRoles.map(x => x.id), [developer, backend]);
 });
 
 test('promote Beta Tester into Developer removes only Tester, keeps Moderator and Artist', async () => {
-  const user = makeMember(ids.first, [tester, moderator, artist, verified]);
+  const user = makeMember(ids.first, [tester, moderator, staffPing, artist, verified]);
   const { interaction } = makeInteraction('promote', ids.first, getRole(developer), getRole(tester),
     new Map([[ids.first, user]]));
   const result = await executeRoleOperation(interaction, 'promote');
   assert.deepEqual(result.success, [ids.first]);
-  same(user.member.roles.cache.keys(), [developer, moderator, artist, verified]);
+  same(user.member.roles.cache.keys(), [developer, moderator, staffPing, artist, verified]);
   same(result.records[0].removedRoles.map(x => x.id), [tester]);
+  same(result.records[0].addedRoles.map(x => x.id), [developer]);
 });
 
 test('role remove Developer cascades specialties but keeps Moderator and Artist', async () => {
-  const user = makeMember(ids.first, [developer, frontend, discord, moderator, artist]);
+  const user = makeMember(ids.first, [developer, frontend, discord, moderator, staffPing, artist]);
   const { interaction } = makeInteraction('remove', ids.first, getRole(developer), null,
     new Map([[ids.first, user]]));
   const result = await executeRoleOperation(interaction, 'remove');
   assert.deepEqual(result.success, [ids.first]);
-  same(user.member.roles.cache.keys(), [moderator, artist]);
+  same(user.member.roles.cache.keys(), [moderator, staffPing, artist]);
   same(result.records[0].removedRoles.map(x => x.id), [developer, frontend, discord]);
 });
 
 test('promote without from to Staff cleans lower Staff ranks', async () => {
-  const user = makeMember(ids.first, [moderator, support, developer, linked]);
+  const user = makeMember(ids.first, [moderator, support, staffPing, developer, linked]);
   const { interaction } = makeInteraction('promote', ids.first, getRole(admin), null,
     new Map([[ids.first, user]]));
   const result = await executeRoleOperation(interaction, 'promote');
   assert.deepEqual(result.success, [ids.first]);
-  same(user.member.roles.cache.keys(), [admin, developer, linked]);
+  same(user.member.roles.cache.keys(), [admin, staffPing, developer, linked]);
 });
 
 test('unrelated Staff to Development role swap is rejected before mutation', async () => {
@@ -265,14 +269,14 @@ test('unrelated Staff to Development role swap is rejected before mutation', asy
 });
 
 test('no DM delivery never undoes a successfully applied role update', async () => {
-  const user = makeMember(ids.first, [support, verified]);
+  const user = makeMember(ids.first, [support, staffPing, verified]);
   user.member.user.send = async () => { throw new Error('DMs disabled'); };
   const { interaction } = makeInteraction('promote', ids.first, getRole(admin), getRole(support),
     new Map([[ids.first, user]]));
   const result = await executeRoleOperation(interaction, 'promote');
   assert.deepEqual(result.success, [ids.first]);
   assert.deepEqual(result.dmFailed, [ids.first]);
-  same(user.member.roles.cache.keys(), [admin, verified]);
+  same(user.member.roles.cache.keys(), [admin, staffPing, verified]);
 });
 
 test('removing a role that is not held fails without mutations', async () => {
@@ -306,14 +310,14 @@ test('member at or above caller hierarchy cannot be mutated', async () => {
 });
 
 test('Manager can add and remove an independent role on themselves', async () => {
-  const user = makeMember(ids.manager, [manager, verified]);
+  const user = makeMember(ids.manager, [manager, staffPing, verified]);
   const members = new Map([[ids.manager, user]]);
   const assign = makeInteraction('add', ids.manager, getRole(artist), null, members);
   assign.interaction.member.roles.cache = new Map([[manager, getRole(manager)]]);
   assign.interaction.member.roles.highest = getRole(manager);
   const added = await executeRoleOperation(assign.interaction, 'add');
   assert.deepEqual(added.success, [ids.manager]);
-  same(user.member.roles.cache.keys(), [manager, verified, artist]);
+  same(user.member.roles.cache.keys(), [manager, staffPing, verified, artist]);
   assert.equal(user.calls.length, 1);
 
   const remove = makeInteraction('remove', ids.manager, getRole(artist), null, members);
@@ -321,7 +325,7 @@ test('Manager can add and remove an independent role on themselves', async () =>
   remove.interaction.member.roles.highest = getRole(manager);
   const removed = await executeRoleOperation(remove.interaction, 'remove');
   assert.deepEqual(removed.success, [ids.manager]);
-  same(user.member.roles.cache.keys(), [manager, verified]);
+  same(user.member.roles.cache.keys(), [manager, staffPing, verified]);
   assert.equal(user.calls.length, 2);
 });
 
@@ -329,7 +333,7 @@ test('Manager self-assignment of Development Access fails because Manager alread
   const roleId = config.developmentAccessRoleId;
   const accessRole = role(roleId, 'Development Access', 9);
   roleCache.set(roleId, accessRole);
-  const user = makeMember(ids.manager, [manager, verified]);
+  const user = makeMember(ids.manager, [manager, staffPing, verified]);
   const { interaction } = makeInteraction('add', ids.manager, accessRole, null,
     new Map([[ids.manager, user]]));
   interaction.member.roles.cache = new Map([[manager, getRole(manager)]]);
@@ -338,7 +342,7 @@ test('Manager self-assignment of Development Access fails because Manager alread
   assert.deepEqual(result.success, []);
   assert.equal(user.calls.length, 0);
   assert.match(result.records[0].error, /already has Development access.*redundant/i);
-  same(user.member.roles.cache.keys(), [manager, verified]);
+  same(user.member.roles.cache.keys(), [manager, staffPing, verified]);
 });
 
 test('Manager cannot change their own rank or self-assign Discord Developer', async () => {
@@ -391,7 +395,7 @@ test.after(() => {
 });
 
 test('Adminstrator delegated Staff Management can promote lower Staff without native Manage Roles', async () => {
-  const user = makeMember(ids.first, [support, verified]);
+  const user = makeMember(ids.first, [support, staffPing, verified]);
   const { interaction } = makeInteraction('promote', ids.first, getRole(moderator), getRole(support),
     new Map([[ids.first, user]]));
   interaction.member.roles.cache = new Map([
@@ -402,11 +406,11 @@ test('Adminstrator delegated Staff Management can promote lower Staff without na
   interaction.member.permissions.has = () => false;
   const result = await executeRoleOperation(interaction, 'promote');
   assert.deepEqual(result.success, [ids.first]);
-  same(user.member.roles.cache.keys(), [moderator, verified]);
+  same(user.member.roles.cache.keys(), [moderator, staffPing, verified]);
 });
 
 test('Adminstrator without Staff Management cannot promote and delegated Staff manager cannot manage Dev', async () => {
-  const user = makeMember(ids.first, [support, developer, verified]);
+  const user = makeMember(ids.first, [support, staffPing, developer, verified]);
   const { interaction, changes } = makeInteraction('promote', ids.first, getRole(moderator), getRole(support),
     new Map([[ids.first, user]]));
   interaction.member.roles.cache = new Map([[admin, getRole(admin)]]);
@@ -467,7 +471,7 @@ test('Manager requires Development Management delegation for Development operati
 test('Founder alone may grant Development Management and Manager cannot self-delegate', async () => {
   const staffManagement = getRole(config.staffManagementRoleId);
   const devManagement = getRole(config.developmentManagementRoleId);
-  const adminUser = makeMember(ids.first, [admin, verified]);
+  const adminUser = makeMember(ids.first, [admin, staffPing, verified]);
   const unauthorized = makeInteraction('add', ids.first, staffManagement, null,
     new Map([[ids.first, adminUser]]));
   unauthorized.interaction.member.roles.cache = new Map([[principal, getRole(principal)]]);
@@ -477,7 +481,7 @@ test('Founder alone may grant Development Management and Manager cannot self-del
   assert.equal(adminUser.calls.length, 0);
   assert.match(JSON.stringify(unauthorized.changes.at(-1)[1]), /Only Founder or Manager/);
 
-  const managerUser = makeMember(ids.first, [manager, verified]);
+  const managerUser = makeMember(ids.first, [manager, staffPing, verified]);
   const authorized = makeInteraction('add', ids.first, devManagement, null,
     new Map([[ids.first, managerUser]]));
   authorized.interaction.user.id = ids.owner;
@@ -486,10 +490,10 @@ test('Founder alone may grant Development Management and Manager cannot self-del
   authorized.interaction.member.permissions.has = () => false;
   const result = await executeRoleOperation(authorized.interaction, 'add');
   assert.deepEqual(result.success, [ids.first]);
-  same(managerUser.member.roles.cache.keys(), [manager, devManagement.id, verified]);
+  same(managerUser.member.roles.cache.keys(), [manager, staffPing, devManagement.id, verified]);
 
   const own = makeInteraction('add', ids.manager, devManagement, null,
-    new Map([[ids.manager, makeMember(ids.manager, [manager, verified])]]));
+    new Map([[ids.manager, makeMember(ids.manager, [manager, staffPing, verified])]]));
   own.interaction.member.roles.cache = new Map([[manager, getRole(manager)]]);
   own.interaction.member.roles.highest = getRole(manager);
   await executeRoleOperation(own.interaction, 'add');
@@ -497,7 +501,7 @@ test('Founder alone may grant Development Management and Manager cannot self-del
 });
 
 test('Staff delegation is revoked in the same atomic update when an Adminstrator is demoted', async () => {
-  const user = makeMember(ids.first, [admin, config.staffManagementRoleId, verified]);
+  const user = makeMember(ids.first, [admin, staffPing, config.staffManagementRoleId, verified]);
   const { interaction } = makeInteraction('demote', ids.first, getRole(support), getRole(admin),
     new Map([[ids.first, user]]));
   interaction.member.roles.cache = new Map([
@@ -509,6 +513,39 @@ test('Staff delegation is revoked in the same atomic update when an Adminstrator
   const result = await executeRoleOperation(interaction, 'demote');
   assert.deepEqual(result.success, [ids.first]);
   assert.equal(user.calls.length, 1);
-  same(user.member.roles.cache.keys(), [support, verified]);
+  same(user.member.roles.cache.keys(), [support, staffPing, verified]);
   same(result.records[0].removedRoles.map(role => role.id), [admin, config.staffManagementRoleId]);
+});
+
+test('Staff team ping role syncs automatically on Support transitions and rejects manual toggles', async () => {
+  const staffTarget = makeMember(ids.first, [verified]);
+  const promoteSupport = makeInteraction('promote', ids.first, getRole(support), null,
+    new Map([[ids.first, staffTarget]]));
+  const granted = await executeRoleOperation(promoteSupport.interaction, 'promote');
+  assert.deepEqual(granted.success, [ids.first]);
+  same(staffTarget.member.roles.cache.keys(), [support, staffPing, verified]);
+  same(granted.records[0].addedRoles.map(r => r.id), [support, staffPing]);
+
+  const demoteSupport = makeInteraction('demote', ids.first, null, getRole(support),
+    new Map([[ids.first, staffTarget]]));
+  const cleared = await executeRoleOperation(demoteSupport.interaction, 'demote');
+  assert.deepEqual(cleared.success, [ids.first]);
+  same(staffTarget.member.roles.cache.keys(), [verified]);
+  same(cleared.records[0].removedRoles.map(r => r.id), [support, staffPing]);
+
+  const manualAdd = makeInteraction('add', ids.first, getRole(staffPing), null,
+    new Map([[ids.first, staffTarget]]));
+  await executeRoleOperation(manualAdd.interaction, 'add');
+  assert.equal(staffTarget.calls.length, 2);
+  assert.match(JSON.stringify(manualAdd.changes.at(-1)[1]), /synchronized automatically/);
+
+  const selfTarget = makeMember(ids.manager, [manager, staffPing, verified]);
+  const selfStaff = makeInteraction('add', ids.manager, getRole(staffPing), null,
+    new Map([[ids.manager, selfTarget]]));
+  selfStaff.interaction.member.roles.cache = new Map([[manager, getRole(manager)]]);
+  selfStaff.interaction.member.roles.highest = getRole(manager);
+  assert.match(targetRoleError(selfStaff.interaction, selfTarget.member, { mode: 'add', toRole: getRole(staffPing) }), /ordinary independent functional roles/);
+  await executeRoleOperation(selfStaff.interaction, 'add');
+  assert.equal(selfTarget.calls.length, 0);
+  assert.match(JSON.stringify(selfStaff.changes.at(-1)[1]), /synchronized automatically/);
 });

@@ -12,7 +12,7 @@ import {
   MessageFlags,
   TextDisplayBuilder,
 } from 'discord.js';
-import { config, updateFileConfig } from '../config.js';
+import { configuredGuildIds, getGuildConfig, updateFileConfig } from '../config.js';
 import type { Guild, Client, GuildMember, Role, ButtonInteraction } from 'discord.js';
 import type { SelfRoleEntry } from '../config.js';
 
@@ -33,12 +33,16 @@ const MAX_SELF_ROLES = 25;
 
 const BUTTON_STYLES = new Set(['Primary', 'Secondary', 'Success', 'Danger']);
 
-const isProtectedRole = (role: Role): boolean => isDevelopmentAccessRole(role) || [config.verifiedRoleId, config.unlinkedRoleId, config.linkedRoleId, config.muteRoleId, config.modRoleId, config.botPermsRoleId, config.botRoleId, config.botsRoleId, config.staffManagementRoleId, config.developmentManagementRoleId, ...(config.protectedRoleIds ?? [])].filter(Boolean).includes(role.id) || ['Verified', 'Unlinked', 'Linked', 'Muted', 'Owner', 'Developer', 'Artist', 'Tester', 'Beta Tester', 'Admin', 'Manager', 'Staff', 'Moderator', 'Support'].includes(role.name);
+const isProtectedRole = (role: Role, guildId?: string | null): boolean => {
+  const cfg = getGuildConfig(guildId ?? role.guild?.id);
+  return isDevelopmentAccessRole(role, cfg.guildId) || [cfg.verifiedRoleId, cfg.unlinkedRoleId, cfg.linkedRoleId, cfg.muteRoleId, cfg.modRoleId, cfg.botPermsRoleId, cfg.botRoleId, cfg.botsRoleId, cfg.staffManagementRoleId, cfg.developmentManagementRoleId, cfg.staffPingRoleId, ...(cfg.protectedRoleIds ?? [])].filter(Boolean).includes(role.id) || ['Verified', 'Unlinked', 'Linked', 'Muted', 'Owner', 'Developer', 'Artist', 'Tester', 'Beta Tester', 'Admin', 'Manager', 'Staff', 'Moderator', 'Support'].includes(role.name);
+};
 
 // Self roles are enabled once a channel is configured and at least one entry has a roleId.
-export function isSelfRolesEnabled() {
-  const roles = Array.isArray(config.selfRoles?.roles) ? config.selfRoles.roles : [];
-  return Boolean(config.selfRoles?.channelId) && roles.some((entry) => entry?.roleId);
+export function isSelfRolesEnabled(guildId?: string | null) {
+  const cfg = getGuildConfig(guildId);
+  const roles = Array.isArray(cfg.selfRoles?.roles) ? cfg.selfRoles.roles : [];
+  return Boolean(cfg.selfRoles?.channelId) && roles.some((entry) => entry?.roleId);
 }
 
 // ---------- Channel + entries ----------
@@ -46,9 +50,10 @@ export function isSelfRolesEnabled() {
 // Finds or creates the self-role channel (config.selfRoles.channelId takes priority;
 // the found/created channel id is persisted back, like the verify channel).
 export async function ensureSelfRolesChannel(guild: Guild, { reason = 'Self-role channel setup' }: { reason?: string } = {}) {
-  const name = String(config.selfRoles?.channelName || 'self-role');
-  let channel = config.selfRoles?.channelId
-    ? await guild.channels.fetch(config.selfRoles.channelId).catch(() => null)
+  const cfg = getGuildConfig(guild.id);
+  const name = String(cfg.selfRoles?.channelName || 'self-role');
+  let channel = cfg.selfRoles?.channelId
+    ? await guild.channels.fetch(cfg.selfRoles.channelId).catch(() => null)
     : null;
   if (!channel) {
     const pool = (await guild.channels.fetch().catch(() => null)) ?? guild.channels.cache;
@@ -58,13 +63,13 @@ export async function ensureSelfRolesChannel(guild: Guild, { reason = 'Self-role
     channel = await guild.channels.create({ name, type: ChannelType.GuildText, reason });
     console.log(`[selfroles] Created the "#${channel.name}" channel (${channel.id}).`);
   }
-  if (config.selfRoles?.channelId !== channel.id) {
-    updateFileConfig({ selfRoles: { channelId: channel.id } });
+  if (cfg.selfRoles?.channelId !== channel.id) {
+    updateFileConfig({ selfRoles: { channelId: channel.id } }, guild.id);
     console.log(`[selfroles] Saved selfRoles.channelId=${channel.id} to config.json.`);
   }
   // Part of the member area: keep it sealed for @everyone when the verify gate is on
   // (verified members keep access via the Member role allow).
-  if (isGateEnabled()) {
+  if (isGateEnabled(guild.id)) {
     const allowRoles = await gateAllowRoles(guild);
     if (allowRoles.length && 'permissionOverwrites' in channel) {
       await applyGateOverwrite(channel, allowRoles, 'Apply the verification gate to the self-role channel');
@@ -76,12 +81,13 @@ export async function ensureSelfRolesChannel(guild: Guild, { reason = 'Self-role
 // Resolves the configured entries against the live guild roles (missing/managed roles
 // are skipped). Button label falls back to the role name; style defaults to Secondary.
 export function buildSelfRoleEntries(guild: Guild): SelfRoleOption[] {
-  const roles = Array.isArray(config.selfRoles?.roles) ? config.selfRoles.roles : [];
+  const cfg = getGuildConfig(guild.id);
+  const roles = Array.isArray(cfg.selfRoles?.roles) ? cfg.selfRoles.roles : [];
   const entries: SelfRoleOption[] = [];
   for (const entry of roles.slice(0, MAX_SELF_ROLES)) {
     if (!entry?.roleId) continue;
     const role = guild.roles.cache.get(entry.roleId) ?? null;
-    if (!role || role.managed || isProtectedRole(role)) continue;
+    if (!role || role.managed || isProtectedRole(role, guild.id)) continue;
     const label = String(entry.label?.trim() || role.name).slice(0, 80);
     const style = entry.style && BUTTON_STYLES.has(entry.style) ? ButtonStyle[entry.style] : ButtonStyle.Secondary;
     entries.push({ role, label, style });
@@ -94,8 +100,9 @@ export function buildSelfRoleEntries(guild: Guild): SelfRoleOption[] {
 // Adds a role entry to config.selfRoles.roles and persists it to config.json (the panel
 // message itself is refreshed by the calling command). Returns { entries } or { error }.
 export function addSelfRoleEntry(role: Role, { label }: { label?: string } = {}) {
-  if (isProtectedRole(role)) return { error: 'This role is system-managed and cannot be self-assigned.' };
-  const roles = Array.isArray(config.selfRoles?.roles) ? config.selfRoles.roles : [];
+  const guildId = role.guild?.id;
+  if (isProtectedRole(role, guildId)) return { error: 'This role is system-managed and cannot be self-assigned.' };
+  const roles = Array.isArray(getGuildConfig(guildId).selfRoles?.roles) ? getGuildConfig(guildId).selfRoles.roles : [];
   if (roles.some((entry) => entry?.roleId === role.id)) {
     return { error: `The **${role.name}** role is already on the self-role panel.` };
   }
@@ -104,7 +111,7 @@ export function addSelfRoleEntry(role: Role, { label }: { label?: string } = {})
   }
   const entry: SelfRoleEntry = { roleId: role.id };
   if (label?.trim()) entry.label = label.trim().slice(0, 80);
-  updateFileConfig({ selfRoles: { roles: [...roles, entry] } });
+  updateFileConfig({ selfRoles: { roles: [...roles, entry] } }, guildId);
   return { entries: roles.length + 1 };
 }
 
@@ -112,14 +119,15 @@ export function addSelfRoleEntry(role: Role, { label }: { label?: string } = {})
 // entries whose role was deleted from the server can still be removed. Returns
 // { entries, name? } or { error }.
 export function removeSelfRoleEntry(role: Role | string | null | undefined, guild: Guild | null = null) {
+  const guildId = guild?.id ?? (typeof role !== 'string' ? role?.guild?.id : undefined);
   const roleId = typeof role === 'string' ? role : role?.id;
   if (!roleId) return { error: 'That role does not exist. Mention it (`<@&role>`) or provide a role ID.' };
-  const roles = Array.isArray(config.selfRoles?.roles) ? config.selfRoles.roles : [];
+  const roles = Array.isArray(getGuildConfig(guildId).selfRoles?.roles) ? getGuildConfig(guildId).selfRoles.roles : [];
   const next = roles.filter((entry) => entry?.roleId !== roleId);
   if (next.length === roles.length) {
     return { error: `<@&${roleId}> is not on the self-role panel.` };
   }
-  updateFileConfig({ selfRoles: { roles: next } });
+  updateFileConfig({ selfRoles: { roles: next } }, guildId);
   const name = typeof role !== 'string' && role?.name ? role.name : (guild?.roles?.cache?.get(roleId)?.name ?? null);
   return { entries: next.length, name };
 }
@@ -168,15 +176,17 @@ function buildSelfRolesPayload(entries: SelfRoleOption[]): { components: Contain
 
 // Edits the stored panel message, or posts a new one when missing. Requires at least
 // one usable role - otherwise nothing is posted and null is returned.
-export async function refreshSelfRolesPanelMessage(client: Client) {
-  if (!isSelfRolesEnabled()) return null;
+export async function refreshSelfRolesPanelMessage(client: Client, targetGuildId?: string | null) {
+  const guildId = targetGuildId ?? configuredGuildIds()[0] ?? '';
+  if (!isSelfRolesEnabled(guildId)) return null;
 
-  const guild = client.guilds.cache.get(config.guildId);
+  const cfg = getGuildConfig(guildId);
+  const guild = client.guilds.cache.get(guildId);
   if (!guild) return null;
 
-  const channel = await guild.channels.fetch(config.selfRoles.channelId).catch(() => null);
+  const channel = await guild.channels.fetch(cfg.selfRoles.channelId).catch(() => null);
   if (!channel || !channel.isTextBased()) {
-    console.warn(`[selfroles] self-role channel ${config.selfRoles.channelId} not found or not text-based.`);
+    console.warn(`[selfroles] self-role channel ${cfg.selfRoles.channelId} not found or not text-based.`);
     return null;
   }
 
@@ -206,17 +216,18 @@ export async function refreshSelfRolesPanelMessage(client: Client) {
 
 // A self-role button press: grants the role when missing, removes it when held.
 export async function toggleSelfRole(interaction: ButtonInteraction<'cached'>) {
-  if (!isSelfRolesEnabled()) {
+  if (!isSelfRolesEnabled(interaction.guildId)) {
     return { error: 'Self roles are not configured - ask the staff to set up `selfRoles` in config.json.' };
   }
+  const cfg = getGuildConfig(interaction.guildId);
   const roleId = interaction.customId.slice(SELF_ROLE_BUTTON_PREFIX.length);
-  const configured = (config.selfRoles.roles ?? []).some((entry) => entry?.roleId === roleId);
+  const configured = (cfg.selfRoles.roles ?? []).some((entry) => entry?.roleId === roleId);
   if (!configured) {
     return { error: 'That role button is no longer configured - run `/install` to refresh the panel.' };
   }
   const role = await interaction.guild.roles.fetch(roleId).catch(() => null);
   if (!role) return { error: 'That role no longer exists - run `/install` to refresh the panel.' };
-  if (isProtectedRole(role)) return { error: 'This role is system-managed and cannot be self-assigned.' };
+  if (isProtectedRole(role, interaction.guildId)) return { error: 'This role is system-managed and cannot be self-assigned.' };
   if (role.managed) {
     return { error: `The **${role.name}** role is managed by an integration and cannot be self-assigned.` };
   }
@@ -236,9 +247,10 @@ export async function toggleSelfRole(interaction: ButtonInteraction<'cached'>) {
 // Ping posted in the self-role channel right after a member verifies, pointing them
 // at the panel below. Each verification adds one removable ping message.
 export async function sendSelfRolePing(member: GuildMember): Promise<void> {
-  if (!isSelfRolesEnabled() || member.user?.bot) return;
+  if (!isSelfRolesEnabled(member.guild?.id) || member.user?.bot) return;
 
-  const channel = await member.guild.channels.fetch(config.selfRoles.channelId).catch(() => null);
+  const channelId = getGuildConfig(member.guild?.id).selfRoles.channelId;
+  const channel = await member.guild.channels.fetch(channelId).catch(() => null);
   if (!channel || !channel.isTextBased()) return;
 
   const embed = baseEmbed(COLORS.success)

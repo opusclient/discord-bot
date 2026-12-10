@@ -17,6 +17,11 @@ export type CaseRecord = {
   expires_at: number | null;
   status: string;
   hidden: number;
+  revoked_by: string | null;
+  revoked_reason: string | null;
+  revoked_at: number | null;
+  log_channel_id: string | null;
+  log_message_id: string | null;
   created_at: number;
   updated_at: number | null;
 };
@@ -150,6 +155,25 @@ export type CloudflareEmailRuleRecord = {
   last_synced_at: number;
 };
 
+export type RoleSyncStateRecord = {
+  pair_key: string;
+  user_id: string;
+  source_guild_id: string;
+  synced_keys_json: string;
+  updated_at: number;
+};
+
+export type OnboardingNoticeRecord = {
+  guild_id: string;
+  user_id: string;
+  channel_id: string;
+  message_id: string;
+  status: string;
+  granted_roles_json: string | null;
+  created_at: number;
+  resolved_at: number | null;
+};
+
 const dbFile = path.resolve(config.dbPath);
 mkdirSync(path.dirname(dbFile), { recursive: true });
 
@@ -196,6 +220,11 @@ CREATE TABLE IF NOT EXISTS cases (
   expires_at    INTEGER,
   status        TEXT NOT NULL DEFAULT 'active',
   hidden        INTEGER NOT NULL DEFAULT 0,
+  revoked_by    TEXT,
+  revoked_reason TEXT,
+  revoked_at    INTEGER,
+  log_channel_id TEXT,
+  log_message_id TEXT,
   created_at    INTEGER NOT NULL,
   updated_at    INTEGER,
   UNIQUE (guild_id, case_number)
@@ -312,6 +341,27 @@ CREATE TABLE IF NOT EXISTS cloudflare_email_rules (
 
 CREATE INDEX IF NOT EXISTS idx_cf_email_rules_email ON cloudflare_email_rules (guild_id, lower(email));
 CREATE INDEX IF NOT EXISTS idx_cf_email_rules_managed ON cloudflare_email_rules (guild_id, managed_by_opus);
+
+CREATE TABLE IF NOT EXISTS role_sync_state (
+  pair_key TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  source_guild_id TEXT NOT NULL,
+  synced_keys_json TEXT NOT NULL DEFAULT '[]',
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (pair_key, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS onboarding_notices (
+  guild_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  channel_id TEXT NOT NULL,
+  message_id TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open',
+  granted_roles_json TEXT,
+  created_at INTEGER NOT NULL,
+  resolved_at INTEGER,
+  PRIMARY KEY (guild_id, user_id)
+);
 `);
 
 // Legacy databases: add the number column when the table already exists without it
@@ -334,6 +384,17 @@ const columns = db.prepare('PRAGMA table_info(cases)').all().map((c) => c.name);
 if (!columns.includes('status')) {
   db.exec("ALTER TABLE cases ADD COLUMN status TEXT NOT NULL DEFAULT 'active'");
   db.exec("UPDATE cases SET status = CASE WHEN active = 1 THEN 'active' ELSE 'removed' END");
+}
+for (const [col, def] of [
+  ['revoked_by', 'TEXT'],
+  ['revoked_reason', 'TEXT'],
+  ['revoked_at', 'INTEGER'],
+  ['log_channel_id', 'TEXT'],
+  ['log_message_id', 'TEXT'],
+]) {
+  if (!columns.includes(col)) {
+    db.exec(`ALTER TABLE cases ADD COLUMN ${col} ${def}`);
+  }
 }
 // The old per-guild config table is superseded by config.json.
 db.exec('DROP TABLE IF EXISTS guild_config');
@@ -429,7 +490,7 @@ export function getActiveCases(guildId: string, userId: string, type: string | n
 export const getActiveTempCases = (): CaseRecord[] =>
   db
     .prepare(
-      "SELECT * FROM cases WHERE status = 'active' AND hidden = 0 AND expires_at IS NOT NULL AND type IN ('mute', 'ban')",
+      "SELECT * FROM cases WHERE status = 'active' AND hidden = 0 AND expires_at IS NOT NULL AND type IN ('mute', 'timeout', 'ban')",
     )
     .all() as unknown as CaseRecord[];
 
@@ -448,6 +509,33 @@ export const setActiveCasesStatus = (guildId: string, userId: string, type: stri
       )
       .run(status, Date.now(), guildId, userId, type).changes,
   );
+
+export const setCaseLogMessage = (id: number, channelId: string, messageId: string): number =>
+  Number(
+    db
+      .prepare('UPDATE cases SET log_channel_id = ?, log_message_id = ?, updated_at = ? WHERE id = ?')
+      .run(channelId, messageId, Date.now(), id).changes,
+  );
+
+export function revokeCase(
+  id: number,
+  {
+    moderatorId,
+    reason,
+    revokedAt = Date.now(),
+  }: { moderatorId: string; reason: string; revokedAt?: number },
+): CaseRecord | null {
+  db.prepare(
+    `UPDATE cases
+     SET status = 'revoked',
+         revoked_by = ?,
+         revoked_reason = ?,
+         revoked_at = ?,
+         updated_at = ?
+     WHERE id = ?`,
+  ).run(moderatorId, reason, revokedAt, revokedAt, id);
+  return getCaseById(id);
+}
 
 export const hideCase = (id: number): number =>
   Number(db.prepare('UPDATE cases SET hidden = 1, updated_at = ? WHERE id = ?').run(Date.now(), id).changes);
@@ -937,3 +1025,70 @@ export const listCloudflareRuleMirror = (
     : 'SELECT * FROM cloudflare_email_rules WHERE guild_id = ? ORDER BY lower(email) ASC';
   return db.prepare(sql).all(guildId) as unknown as CloudflareEmailRuleRecord[];
 };
+
+export const getRoleSyncState = (pairKey: string, userId: string): RoleSyncStateRecord | null =>
+  (db.prepare('SELECT * FROM role_sync_state WHERE pair_key = ? AND user_id = ?').get(pairKey, userId) as unknown as RoleSyncStateRecord | undefined) ?? null;
+
+export const listRoleSyncStates = (pairKey: string): RoleSyncStateRecord[] =>
+  db.prepare('SELECT * FROM role_sync_state WHERE pair_key = ?').all(pairKey) as unknown as RoleSyncStateRecord[];
+
+export function upsertRoleSyncState({
+  pairKey,
+  userId,
+  sourceGuildId,
+  syncedKeys,
+  updatedAt = Date.now(),
+}: {
+  pairKey: string;
+  userId: string;
+  sourceGuildId: string;
+  syncedKeys: string[];
+  updatedAt?: number;
+}): RoleSyncStateRecord {
+  const normalizedJson = JSON.stringify([...new Set(syncedKeys)].sort());
+  db.prepare(
+    `INSERT INTO role_sync_state (pair_key, user_id, source_guild_id, synced_keys_json, updated_at)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(pair_key, user_id) DO UPDATE SET
+       source_guild_id = excluded.source_guild_id,
+       synced_keys_json = excluded.synced_keys_json,
+       updated_at = excluded.updated_at`,
+  ).run(pairKey, userId, sourceGuildId, normalizedJson, updatedAt);
+  return getRoleSyncState(pairKey, userId)!;
+}
+
+export const getOnboardingNotice = (guildId: string, userId: string): OnboardingNoticeRecord | null =>
+  (db.prepare('SELECT * FROM onboarding_notices WHERE guild_id = ? AND user_id = ?').get(guildId, userId) as unknown as OnboardingNoticeRecord | undefined) ?? null;
+
+export function upsertOnboardingNotice({
+  guildId,
+  userId,
+  channelId,
+  messageId,
+  status = 'open',
+  grantedRoles = null,
+  createdAt = Date.now(),
+  resolvedAt = null,
+}: {
+  guildId: string;
+  userId: string;
+  channelId: string;
+  messageId: string;
+  status?: string;
+  grantedRoles?: string[] | null;
+  createdAt?: number;
+  resolvedAt?: number | null;
+}): OnboardingNoticeRecord {
+  const rolesJson = grantedRoles ? JSON.stringify(grantedRoles) : null;
+  db.prepare(
+    `INSERT INTO onboarding_notices (guild_id, user_id, channel_id, message_id, status, granted_roles_json, created_at, resolved_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(guild_id, user_id) DO UPDATE SET
+       channel_id = excluded.channel_id,
+       message_id = excluded.message_id,
+       status = excluded.status,
+       granted_roles_json = excluded.granted_roles_json,
+       resolved_at = excluded.resolved_at`,
+  ).run(guildId, userId, channelId, messageId, status, rolesJson, createdAt, resolvedAt);
+  return getOnboardingNotice(guildId, userId)!;
+}

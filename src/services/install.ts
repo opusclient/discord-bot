@@ -1,4 +1,4 @@
-import { config } from '../config.js';
+import { getGuildConfig, isConfiguredGuildId } from '../config.js';
 import type { Guild, Client } from 'discord.js';
 
 type SetupResult = { label: string; status: string; detail: string };
@@ -7,8 +7,9 @@ import { deleteInstallMessage, getInstallMessage, listInstallMessages, setInstal
 import { baseEmbed, buildV2Payload, truncate } from '../utils/embeds.js';
 import { AUDIT_LOG_MESSAGE_KEY } from './auditlog.js';
 import { STATUS_MESSAGE_KEY, refreshStatusMessage } from './status.js';
-import { SERVER_STATS_MESSAGE_KEY } from './serverstats.js';
-import { TRAP_MESSAGE_KEY } from './trap.js';
+import { SERVER_STATS_MESSAGE_KEY, refreshServerStatsMessage } from './serverstats.js';
+import { WEB_STATUS_MESSAGE_KEY, refreshWebStatusMessage } from './webstatus.js';
+import { TRAP_MESSAGE_KEY, refreshTrapMessage } from './trap.js';
 import { TICKET_PANEL_MESSAGE_KEY, refreshTicketPanelMessage } from './tickets.js';
 import { VERIFY_MESSAGE_KEY, refreshVerifyMessage } from './verify.js';
 import { SELF_ROLES_MESSAGE_KEY, refreshSelfRolesPanelMessage } from './selfroles.js';
@@ -20,7 +21,8 @@ export const INSTALL_MESSAGE_LABELS = {
   [MUTED_CMDS_MESSAGE_KEY]: 'Muted-commands notice',
   [AUDIT_LOG_MESSAGE_KEY]: 'Audit log notice',
   [STATUS_MESSAGE_KEY]: 'Bot status message',
-  [SERVER_STATS_MESSAGE_KEY]: 'Server stats message',
+  [SERVER_STATS_MESSAGE_KEY]: 'Server status message',
+  [WEB_STATUS_MESSAGE_KEY]: 'Web status message',
   [TICKET_PANEL_MESSAGE_KEY]: 'Ticket panel message',
   [VERIFY_MESSAGE_KEY]: 'Verification message',
   [SELF_ROLES_MESSAGE_KEY]: 'Self-role panel message',
@@ -48,10 +50,11 @@ export function buildMutedCmdsNotice(guild: Guild) {
   };
 }
 
-export async function refreshMutedCmdsNotice(client: Client) {
-  const channelId = config.mutedBotCmdsChannelId;
+export async function refreshMutedCmdsNotice(client: Client, targetGuildId?: string | null) {
+  const guildId = targetGuildId ?? getGuildConfig().guildId;
+  const channelId = getGuildConfig(guildId).mutedBotCmdsChannelId;
   if (!channelId) return null;
-  const guild = client.guilds.cache.get(config.guildId);
+  const guild = client.guilds.cache.get(guildId);
   if (!guild) return null;
   const channel = await guild.channels.fetch(channelId).catch(() => null);
   if (!channel?.isTextBased() || !('messages' in channel) || !('send' in channel)) {
@@ -75,21 +78,27 @@ export async function refreshMutedCmdsNotice(client: Client) {
 }
 
 export async function runInstall(client: Client, guild: Guild): Promise<SetupResult[]> {
-  if (guild.id !== config.guildId) {
+  if (!isConfiguredGuildId(guild.id)) {
     return [{ label: 'Server', status: 'Mismatch', detail: 'Opus System is not configured for this guild.' }];
   }
+  const cfg = getGuildConfig(guild.id);
   const checks: Array<[string, () => Promise<unknown>]> = [
-    ['Verify panel', () => refreshVerifyMessage(client)],
-    ['Ticket panel', () => refreshTicketPanelMessage(client)],
-    ['Muted commands notice', () => refreshMutedCmdsNotice(client)],
-    ['Status panel', () => refreshStatusMessage(client)],
-    ['Self-role panel', () => refreshSelfRolesPanelMessage(client)],
+    ['Verify panel', () => refreshVerifyMessage(client, guild.id)],
+    ['Ticket panel', () => refreshTicketPanelMessage(client, guild.id)],
+    ['Muted commands notice', () => refreshMutedCmdsNotice(client, guild.id)],
+    ['Status panel', () => refreshStatusMessage(client, guild.id)],
+    ['Server status panel', () => refreshServerStatsMessage(client, guild.id)],
+    ['Web status panel', () => refreshWebStatusMessage(client, guild.id)],
+    ['Self-role panel', () => refreshSelfRolesPanelMessage(client, guild.id)],
+    ['Do-not-type warning message', () => refreshTrapMessage(client, guild.id)],
   ];
   const results: SetupResult[] = [
     {
       label: 'Server configuration',
       status: 'OK',
-      detail: 'Opus Manager manages guild roles, categories, channels and permissions.',
+      detail: cfg.serverManagedByOpusManager
+        ? 'Opus Manager manages guild roles, categories, channels and permissions.'
+        : 'Managed directly inside this guild configuration.',
     },
   ];
   for (const [label, action] of checks) {
@@ -109,7 +118,7 @@ export async function runInstall(client: Client, guild: Guild): Promise<SetupRes
 }
 
 export async function runUninstall(client: Client, guild: Guild): Promise<SetupResult[]> {
-  if (guild.id !== config.guildId) {
+  if (!isConfiguredGuildId(guild.id)) {
     return [{label:'Server',status:'Mismatch',detail:'This guild is not configured for Opus System.'}];
   }
   const results: SetupResult[] = [];

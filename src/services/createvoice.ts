@@ -13,7 +13,7 @@ import {
   TextInputStyle,
   UserSelectMenuBuilder,
 } from 'discord.js';
-import { config } from '../config.js';
+import { getGuildConfig } from '../config.js';
 import type { GuildMember, VoiceChannel, VoiceBasedChannel, VoiceState, ButtonInteraction, StringSelectMenuInteraction, UserSelectMenuInteraction, ModalSubmitInteraction } from 'discord.js';
 import type { VoiceRecord } from '../db.js';
 import { COLORS } from '../constants.js';
@@ -131,7 +131,7 @@ export async function refreshVoicePanel(channel: VoiceBasedChannel, row: VoiceRe
 // Joined the lobby: reuse the member's own channel, otherwise spawn a new one,
 // move them in and post the settings panel into the channel's text chat.
 export async function handleVoiceJoin(oldState: VoiceState, newState: VoiceState): Promise<void> {
-  const lobbyId = config.createVoice.lobbyChannelId;
+  const lobbyId = getGuildConfig(newState.guild.id).createVoice.lobbyChannelId;
   if (!lobbyId || newState.channelId !== lobbyId || newState.channelId === oldState.channelId) return;
   const member = newState.member;
   if (!member || member.user?.bot) return;
@@ -190,7 +190,7 @@ export async function handleVoiceJoin(oldState: VoiceState, newState: VoiceState
 // to the first remaining member and refresh the panel.
 export async function handleVoiceLeave(oldState: VoiceState): Promise<void> {
   const channel = oldState.channel;
-  if (!channel || channel.id === config.createVoice.lobbyChannelId) return;
+  if (!channel || channel.id === getGuildConfig(oldState.guild.id).createVoice.lobbyChannelId) return;
 
   const row = getVoiceRowByChannel(oldState.guild.id, channel.id);
   if (!row) return;
@@ -344,7 +344,7 @@ export async function inviteVoiceMembers(interaction: UserSelectMenuInteraction<
             `Join: ${link}`,
           ].join('\n'),
         )
-        .setFooter({ text: `Invited via the ${config.botName} voice panel - ${interaction.guild.name}` });
+        .setFooter({ text: `Invited via the ${getGuildConfig(interaction.guild?.id).botName} voice panel - ${interaction.guild.name}` });
       const sent = await user.send({ embeds: [dm], allowedMentions: { users: [] } }).catch(() => null);
       if (!sent) dmFailures.push(userId);
     }

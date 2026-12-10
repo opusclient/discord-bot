@@ -2,7 +2,7 @@ import { REST, Routes } from 'discord.js';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { mkdir, writeFile } from 'node:fs/promises';
-import { assertConfig, config } from './config.js';
+import { assertConfig, config, configuredGuildIds } from './config.js';
 import { loadCommands } from './utils/loaders.js';
 
 type OptionDefinition = {
@@ -86,10 +86,13 @@ const commands = await loadCommands(path.join(root, 'commands'), new Map());
 const desired = requireCommandList([...commands.values()].map(command => command.data.toJSON()));
 const rest = new REST({ version: '10' }).setToken(config.token);
 
-async function readRemote(): Promise<CommandRegistry> {
+const guildFlag = process.argv.find(arg => arg.startsWith('--guild='))?.split('=')[1] ?? '';
+const targetGuildIds = guildFlag ? [guildFlag] : configuredGuildIds();
+
+async function readRemote(guildId: string): Promise<CommandRegistry> {
   const [global, guild] = await Promise.all([
     rest.get(Routes.applicationCommands(config.clientId)),
-    rest.get(Routes.applicationGuildCommands(config.clientId, config.guildId)),
+    rest.get(Routes.applicationGuildCommands(config.clientId, guildId)),
   ]);
   return { global: requireCommandList(global), guild: requireCommandList(guild) };
 }
@@ -100,59 +103,61 @@ try {
     throw new Error('Token belongs to a different Discord application');
   }
 
-  const current = await readRemote();
-  console.log(JSON.stringify({
-    stage: 'audit',
-    guildId: config.guildId,
-    expected: desired.length,
-    guild: current.guild.length,
-    global: current.global.length,
-    guildDifferences: diff(current.guild, desired),
-    globalCommandNames: current.global.map(command => command.name),
-  }));
+  for (const guildId of targetGuildIds) {
+    const current = await readRemote(guildId);
+    console.log(JSON.stringify({
+      stage: 'audit',
+      guildId,
+      expected: desired.length,
+      guild: current.guild.length,
+      global: current.global.length,
+      guildDifferences: diff(current.guild, desired),
+      globalCommandNames: current.global.map(command => command.name),
+    }));
 
-  if (process.argv.includes('--check')) process.exit(0);
+    if (process.argv.includes('--check')) continue;
 
-  const dir = path.join(root, '../data/backups');
-  await mkdir(dir, { recursive: true });
-  const backup = path.join(
-    dir,
-    'slash-commands-before-migration-' + new Date().toISOString().replace(/[:.]/g, '-') + '.json'
-  );
-  await writeFile(backup, JSON.stringify({
-    guildId: config.guildId,
-    applicationId: config.clientId,
-    previousGuild: current.guild,
-    previousGlobal: current.global,
-    desired,
-  }, null, 2), { mode: 0o600, flag: 'wx' });
-  console.log(JSON.stringify({ stage: 'backup', path: backup }));
+    const dir = path.join(root, '../data/backups');
+    await mkdir(dir, { recursive: true });
+    const backup = path.join(
+      dir,
+      `slash-commands-before-migration-${guildId}-${new Date().toISOString().replace(/[:.]/g, '-')}.json`
+    );
+    await writeFile(backup, JSON.stringify({
+      guildId,
+      applicationId: config.clientId,
+      previousGuild: current.guild,
+      previousGlobal: current.global,
+      desired,
+    }, null, 2), { mode: 0o600, flag: 'wx' });
+    console.log(JSON.stringify({ stage: 'backup', guildId, path: backup }));
 
-  await rest.put(Routes.applicationGuildCommands(config.clientId, config.guildId), { body: desired });
-  const staged = await readRemote();
-  const guildDiff = diff(staged.guild, desired);
-  if (!empty(guildDiff)) {
-    throw new Error('Guild slash command verification failed: ' + JSON.stringify(guildDiff));
+    await rest.put(Routes.applicationGuildCommands(config.clientId, guildId), { body: desired });
+    const staged = await readRemote(guildId);
+    const guildDiff = diff(staged.guild, desired);
+    if (!empty(guildDiff)) {
+      throw new Error(`Guild slash command verification failed (${guildId}): ` + JSON.stringify(guildDiff));
+    }
+    console.log(JSON.stringify({ stage: 'guild-updated', guildId, count: staged.guild.length }));
+
+    if (staged.global.length) {
+      await rest.put(Routes.applicationCommands(config.clientId), { body: [] });
+    }
+
+    const final = await readRemote(guildId);
+    const differences = diff(final.guild, desired);
+    const complete = empty(differences) && final.global.length === 0;
+    console.log(JSON.stringify({
+      stage: 'verified',
+      complete,
+      guildId,
+      guildCount: final.guild.length,
+      globalCount: final.global.length,
+      differences,
+      names: final.guild.map(command => command.name).sort(),
+    }));
+    if (!complete) process.exitCode = 2;
   }
-  console.log(JSON.stringify({ stage: 'guild-updated', count: staged.guild.length }));
-
-  if (staged.global.length) {
-    await rest.put(Routes.applicationCommands(config.clientId), { body: [] });
-  }
-
-  const final = await readRemote();
-  const differences = diff(final.guild, desired);
-  const complete = empty(differences) && final.global.length === 0;
-  console.log(JSON.stringify({
-    stage: 'verified',
-    complete,
-    guildId: config.guildId,
-    guildCount: final.guild.length,
-    globalCount: final.global.length,
-    differences,
-    names: final.guild.map(command => command.name).sort(),
-  }));
-  if (!complete) process.exitCode = 2;
 } catch (error) {
   console.error('[slash-deploy]', error instanceof Error ? error.message : String(error));
   process.exitCode = 1;

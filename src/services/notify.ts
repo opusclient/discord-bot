@@ -17,6 +17,7 @@ import { baseEmbed, rel, truncate, ts } from '../utils/embeds.js';
 const ACTION_TITLES = {
   warn: 'Warning Received',
   mute: 'You Have Been Muted',
+  timeout: 'You Have Been Timed Out',
   kick: 'You Have Been Kicked',
   ban: 'You Have Been Banned',
 };
@@ -24,12 +25,14 @@ const ACTION_TITLES = {
 const ACTION_SENTENCES = {
   warn: 'You have received a warning in',
   mute: 'You have been muted in',
+  timeout: 'You have been timed out in',
   kick: 'You have been kicked from',
   ban: 'You have been banned from',
 };
 
 const REAPPLY_TITLES = {
   mute: 'Mute Re-applied',
+  timeout: 'Timeout Re-applied',
   ban: 'Ban Re-applied',
 };
 

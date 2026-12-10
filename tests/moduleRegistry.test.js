@@ -5,7 +5,7 @@ import { loadCommands } from '../src/utils/loaders.js';
 
 test('slash commands have unique names and valid definitions', async () => {
   const commands = await loadCommands(path.resolve('src/commands'), new Map());
-  assert.equal(commands.size, 28);
+  assert.equal(commands.size, 31);
   for (const [name, command] of commands) {
     assert.equal(command.data.toJSON().name, name);
     assert.equal(typeof command.execute, 'function');

@@ -5,7 +5,7 @@
 // - Bots: shared role for bot accounts.
 // - Bot ("Moderation Bot" by default): dedicated role for this bot, meant to sit at the top.
 import { PermissionsBitField } from 'discord.js';
-import { config, updateFileConfig } from '../config.js';
+import { getGuildConfig, updateFileConfig } from '../config.js';
 import type { Guild, Role, RoleCreateOptions } from 'discord.js';
 
 type RoleKind = 'member' | 'bots' | 'bot' | 'botPerms';
@@ -37,9 +37,10 @@ const ROLE_DEFS: Record<RoleKind, { idKey: string; nameKey: string; permissions:
 // Generic find-or-create. New roles spawn at the bottom; creation order in the installer
 // (this bot > Bots > Muted > Member) gives them a sane relative hierarchy.
 async function ensureRole(guild: Guild, kind: RoleKind, { createIfMissing = true, reason = 'Role setup' }: RoleSetupOptions = {}): Promise<Role | null> {
+  const cfg = getGuildConfig(guild.id);
   const { idKey, nameKey, permissions, color, hoist = false } = ROLE_DEFS[kind];
-  const id = config[idKey as keyof typeof config] as string;
-  const name = config[nameKey as keyof typeof config] as string;
+  const id = cfg[idKey as keyof typeof cfg] as string;
+  const name = cfg[nameKey as keyof typeof cfg] as string;
 
   let role = id ? await guild.roles.fetch(id).catch(() => null) : null;
   if (!role) {
@@ -48,7 +49,7 @@ async function ensureRole(guild: Guild, kind: RoleKind, { createIfMissing = true
         (r) => !r.managed && r.name.toLowerCase() === String(name).toLowerCase(),
       ) ?? null;
   }
-  if (!role && (!createIfMissing || config.serverManagedByOpusManager)) return null;
+  if (!role && (!createIfMissing || cfg.serverManagedByOpusManager)) return null;
   if (!role) {
     // Only include the keys that carry values: colourless roles (and empty permission
     // sets) must be omitted entirely - newer discord.js converts them to numbers and
@@ -59,8 +60,8 @@ async function ensureRole(guild: Guild, kind: RoleKind, { createIfMissing = true
     role = await guild.roles.create(options);
     console.log(`[roles] Created the "${role.name}" role (${role.id}).`);
   }
-  if (config[idKey as keyof typeof config] !== role.id) {
-    updateFileConfig({ [idKey]: role.id });
+  if (cfg[idKey as keyof typeof cfg] !== role.id) {
+    updateFileConfig({ [idKey]: role.id }, guild.id);
     console.log(`[roles] Saved ${idKey}=${role.id} to config.json.`);
   }
   return role;

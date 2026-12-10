@@ -9,7 +9,7 @@ import {
   ThumbnailBuilder,
   escapeMarkdown
 } from 'discord.js';
-import { config } from '../config.js';
+import { config, getGuildConfig, isConfiguredGuildId } from '../config.js';
 import { COLORS } from '../constants.js';
 import { baseEmbed, buildV2Payload, quoteLine, truncate } from '../utils/embeds.js';
 import type { V2Payload } from '../utils/embeds.js';
@@ -101,10 +101,15 @@ const statusText = (mode: RoleOperation): string => ({
   demote: 'Your staff position has been updated.'
 })[mode] ?? 'Your account roles have been updated.';
 
-export function ticketPanelUrl(guildId: string, panelId: string | null | undefined = config.tickets?.panelChannelId): string | null {
+export function ticketPanelUrl(guildId: string, panelId?: string | null): string | null {
+  const resolvedPanelId = panelId ?? (
+    isConfiguredGuildId(guildId)
+      ? getGuildConfig(guildId).tickets?.panelChannelId
+      : config.tickets?.panelChannelId
+  );
   if (!/^\d{17,20}$/.test(String(guildId ?? ''))) return null;
-  if (!/^\d{17,20}$/.test(String(panelId ?? ''))) return null;
-  return 'https://discord.com/channels/' + guildId + '/' + panelId;
+  if (!/^\d{17,20}$/.test(String(resolvedPanelId ?? ''))) return null;
+  return 'https://discord.com/channels/' + guildId + '/' + resolvedPanelId;
 }
 
 export function buildRoleNotification({ member, fromRole, toRole, removedRoles = [], addedRoles = [], family = null, regularMember = false, mode, guild, moderator, reason, referenceId, timestamp = Date.now() }: RoleNotificationInput): { flags: MessageFlags.IsComponentsV2; components: ContainerBuilder[]; allowedMentions: { parse: [] } } {

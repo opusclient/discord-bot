@@ -1,5 +1,5 @@
 // Automatic mute escalation when a member reaches the configured warning threshold.
-import { config } from '../config.js';
+import { getGuildConfig } from '../config.js';
 import type { Guild, Client } from 'discord.js';
 import { countActiveByType, getActiveCases } from '../db.js';
 import { parseDuration } from '../utils/duration.js';
@@ -7,7 +7,7 @@ import { applyMute } from './mutes.js';
 
 // Returns { caseRow, threshold } when an automatic mute was applied, otherwise null.
 export async function applyWarnEscalation(guild: Guild, userId: string, client: Client) {
-  const { threshold, duration } = config.warnEscalation ?? {};
+  const { threshold, duration } = getGuildConfig(guild.id).warnEscalation ?? {};
   if (!threshold || threshold <= 0) return null;
 
   const activeWarns = countActiveByType(guild.id, userId, 'warn');

@@ -8,8 +8,8 @@ type ResolvedMember = GuildMember | User;
 type ResolvedTicketTarget = GuildMember | User | Role;
 
 
-import { config } from '../config.js';
-import { COLORS, HISTORY_PAGE_SIZE, MAX_BAN_MS, MAX_MUTE_MS, WARNINGS_PAGE_SIZE } from '../constants.js';
+import { config, getGuildConfig } from '../config.js';
+import { COLORS, HISTORY_PAGE_SIZE, MAX_BAN_MS, MAX_MUTE_MS, MAX_TIMEOUT_MS, WARNINGS_PAGE_SIZE } from '../constants.js';
 import {
   countActiveByType,
   createCase,
@@ -17,7 +17,9 @@ import {
   getCaseByNumber,
   hideCase,
   listCases,
+  revokeCase,
   setActiveCasesStatus,
+  setCaseStatus,
 } from '../db.js';
 import { applyWarnEscalation } from '../services/escalation.js';
 import {
@@ -26,8 +28,8 @@ import {
   runInstall,
   runUninstall,
 } from '../services/install.js';
-import { logCase } from '../services/log.js';
-import { applyMute, applyMuteOverwritesAll, ensureMuteRole, removeMute } from '../services/mutes.js';
+import { logCase, sendModLog, updateCaseLogMessage } from '../services/log.js';
+import { applyMute, applyMuteOverwritesAll, applyTimeout, ensureMuteRole, isMemberTimedOut, removeMute, removeTimeout } from '../services/mutes.js';
 import { sendPunishmentDm } from '../services/notify.js';
 import { cancelCaseTimer, scheduleCase } from '../services/scheduler.js';
 import {
@@ -37,7 +39,6 @@ import {
   removeSelfRoleEntry,
 } from '../services/selfroles.js';
 import { restartProcess } from '../services/restart.js';
-import { sendModLog } from '../services/log.js';
 import { purgeMessages, describePurge, buildPurgeLogEmbed, isPurgeBlockedChannel } from '../services/purge.js';
 import {
   addTicketStaffRole,
@@ -81,10 +82,12 @@ import {
 const ALIASES = {
   mute: 'mute',
   unmute: 'unmute',
+  timeout: 'timeout',
   kick: 'kick',
   ban: 'ban',
   unban: 'unban',
   warn: 'warn',
+  unwarn: 'unwarn',
   history: 'history',
   puns: 'history',
   h: 'history',
@@ -110,7 +113,7 @@ const ALIASES = {
 };
 
 const DURATION_TOKEN = /^(?:\d+[smhdw])+$|^perm(?:anent|anently)?$/i;
-const HISTORY_TYPES = ['all', 'warn', 'mute', 'kick', 'ban', 'unmute', 'unban', 'note'];
+const HISTORY_TYPES = ['all', 'warn', 'mute', 'timeout', 'kick', 'ban', 'unmute', 'unban', 'note'];
 
 const looksLikeDuration = (token: string): boolean => DURATION_TOKEN.test(token);
 
@@ -244,16 +247,20 @@ async function unmuteCommand(message: GuildMessage, args: string[], client: Clie
   if (!resolved) return replyErr(message, 'No member matched that exactly. Mention them, use their user ID, or type their exact username / display name.');
   const target = resolved.target;
 
-  const reason = resolved.rest.join(' ').trim() || null;
+  const reason = resolved.rest.join(' ').trim();
+  if (!reason) return replyErr(message, `Usage: \`${config.prefix}unmute <user> <reason>\``);
   try {
-    const caseRow = await removeMute(message.guild, {
+    const result = await removeMute(message.guild, {
       userId: target.id,
       member: isMember(target) ? target : null,
       moderatorId: message.author.id,
       reason,
       clientId: client.user?.id ?? '',
     });
-    if (!caseRow) return replyErr(message, `<@${target.id}> is not muted.`);
+    if (!result) return replyErr(message, `<@${target.id}> is not muted.`);
+    const extraLines = result.revokedCases.length
+      ? [quoteLine('Updated Record', result.revokedCases.map((c) => `#${c.case_number} → \`Revoked\``).join(', '))]
+      : [quoteLine('Updated Record', 'Muted role removed (no active mute case found)')];
     await replyV2(
       message,
       buildActionPayload({
@@ -261,11 +268,109 @@ async function unmuteCommand(message: GuildMessage, args: string[], client: Clie
         target: toUser(target),
         reason,
         guildName: message.guild.name,
+        extraLines,
       }),
     );
   } catch (err) {
     console.error('[prefix:unmute]', err);
     await replyErr(message, `Could not unmute: ${(err instanceof Error ? err.message : String(err))}`);
+  }
+}
+
+async function timeoutCommand(message: GuildMessage, args: string[], client: Client) {
+  if (!ensureModeratorMessage(message, PermissionsBitField.Flags.ModerateMembers, 'Moderate Members')) return;
+  if (!message.guild.members.me?.permissions.has(PermissionsBitField.Flags.ModerateMembers)) {
+    return replyErr(message, 'The bot is missing the **Moderate Members** permission.');
+  }
+
+  const resolved = await resolveTargetArgs(message.guild, args);
+  if (!resolved) return replyErr(message, 'No member matched that exactly. Mention them, use their user ID, or type their exact username / display name.');
+  const target = resolved.target;
+  if (isMember(target) && !canModerateMemberMessage(message, target)) return;
+
+  const [rawDuration, ...rest] = resolved.rest;
+  if (!rawDuration) return replyErr(message, `Usage: \`${config.prefix}timeout <user> <duration|off> [reason]\``);
+  const reason = rest.join(' ').trim() || null;
+
+  if (/^(off|clear|remove|untimeout|none|0)$/i.test(rawDuration)) {
+    try {
+      const result = await removeTimeout(message.guild, {
+        userId: target.id,
+        member: isMember(target) ? target : null,
+        moderatorId: message.author.id,
+        reason,
+        clientId: client.user?.id ?? '',
+      });
+      if (!result) return replyErr(message, `<@${target.id}> is not currently timed out.`);
+      const extraLines = result.revokedCases.length
+        ? [quoteLine('Updated Record', result.revokedCases.map((c) => `#${c.case_number} → \`Revoked\``).join(', '))]
+        : [quoteLine('Updated Record', 'Native timeout removed (no active timeout case found)')];
+      await replyV2(
+        message,
+        buildActionPayload({
+          action: 'untimeout',
+          target: toUser(target),
+          reason: reason || 'Timeout removed by staff',
+          guildName: message.guild.name,
+          extraLines,
+        }),
+      );
+    } catch (err) {
+      console.error('[prefix:timeout:remove]', err);
+      await replyErr(message, `Could not remove timeout: ${(err instanceof Error ? err.message : String(err))}`);
+    }
+    return;
+  }
+
+  if (!isMember(target)) return replyErr(message, 'That user is not in this server.');
+  if (target.permissions?.has?.(PermissionsBitField.Flags.Administrator)) {
+    return replyErr(message, 'Cannot timeout an administrator.');
+  }
+
+  let durationMs: number | null;
+  try {
+    durationMs = parseDuration(rawDuration);
+  } catch (err) {
+    return replyErr(message, err instanceof Error ? err.message : String(err));
+  }
+  if (!durationMs) {
+    return replyErr(message, 'Discord timeouts cannot be permanent (max 28 days). Use mute for longer restrictions.');
+  }
+  if (durationMs > MAX_TIMEOUT_MS) {
+    return replyErr(message, 'Maximum Discord timeout duration is 28 days. Use mute for longer restrictions.');
+  }
+
+  const now = Date.now();
+  const active = getActiveCases(message.guild.id, target.id, 'timeout').filter((c) => {
+    if (!c.expires_at || c.expires_at > now) return true;
+    setCaseStatus(c.id, 'expired');
+    return false;
+  });
+  if (active.length || isMemberTimedOut(target)) {
+    const ref = active[0] ? ` (Case #${active[0].case_number})` : '';
+    return replyErr(message, `<@${target.id}> is already timed out${ref}. Use \`${config.prefix}timeout <user> off\` first.`);
+  }
+
+  try {
+    await applyTimeout(message.guild, target, {
+      moderatorId: message.author.id,
+      reason,
+      durationMs,
+      clientId: client.user?.id ?? '',
+    });
+    await replyV2(
+      message,
+      buildActionPayload({
+        action: 'timeout',
+        target: target.user,
+        durationMs,
+        reason,
+        guildName: message.guild.name,
+      }),
+    );
+  } catch (err) {
+    console.error('[prefix:timeout]', err);
+    await replyErr(message, `Could not timeout: ${(err instanceof Error ? err.message : String(err))}`);
   }
 }
 
@@ -371,36 +476,78 @@ async function unbanCommand(message: GuildMessage, args: string[], client: Clien
   if (!ensureModeratorMessage(message, PermissionsBitField.Flags.BanMembers, 'Ban Members')) return;
 
   const userId = (args[0] ?? '').trim();
-  if (!/^\d{17,20}$/.test(userId)) {
-    return replyErr(message, `Usage: \`${config.prefix}unban <user id> [reason]\``);
+  const reason = args.slice(1).join(' ').trim();
+  if (!/^\d{17,20}$/.test(userId) || !reason) {
+    return replyErr(message, `Usage: \`${config.prefix}unban <user id> <reason>\``);
   }
   const existing = await message.guild.bans.fetch(userId).catch(() => null);
   if (!existing) return replyErr(message, `<@${userId}> is not banned.`);
 
-  const reason = args.slice(1).join(' ').trim() || null;
-  for (const c of getActiveCases(message.guild.id, userId, 'ban')) cancelCaseTimer(c.id);
-  setActiveCasesStatus(message.guild.id, userId, 'ban', 'removed');
-
   try {
     await message.guild.bans.remove(
       userId,
-      `Unban by ${message.author.tag}${reason ? `: ${reason}` : ''}`.slice(0, 512),
+      `Unban by ${message.author.tag}: ${reason}`.slice(0, 512),
     );
   } catch (err) {
     return replyErr(message, `Could not unban: ${(err instanceof Error ? err.message : String(err))}`);
   }
 
-  const caseRow = createCase({
-    guildId: message.guild.id,
-    userId,
-    moderatorId: message.author.id,
-    type: 'unban',
-    reason,
-  });
-  await logCase(message.guild, caseRow, { clientId: client.user?.id ?? '' });
+  const activeBans = getActiveCases(message.guild.id, userId, 'ban');
+  const revokedCases = [];
+  for (const c of activeBans) {
+    cancelCaseTimer(c.id);
+    const updated = revokeCase(c.id, { moderatorId: message.author.id, reason });
+    if (updated) {
+      revokedCases.push(updated);
+      await updateCaseLogMessage(message.guild, updated, { clientId: client.user?.id ?? '' });
+    }
+  }
+  if (!revokedCases.length) {
+    await sendModLog(
+      message.guild,
+      baseEmbed(COLORS.unban)
+        .setTitle('User Unbanned (Out-of-Band Ban)')
+        .setDescription(`<@${userId}> (\`${userId}\`) was unbanned by <@${message.author.id}>.\n**Reason:** ${reason}`)
+        .setTimestamp(Date.now()),
+    );
+  }
+  const extraLines = revokedCases.length
+    ? [quoteLine('Updated Record', revokedCases.map((c) => `#${c.case_number} → \`Revoked\``).join(', '))]
+    : [quoteLine('Updated Record', 'Guild ban removed (no active DB ban case found)')];
   await replyV2(
     message,
-    buildActionPayload({ action: 'unban', target: existing.user, reason, guildName: message.guild.name }),
+    buildActionPayload({ action: 'unban', target: existing.user, reason, guildName: message.guild.name, extraLines }),
+  );
+}
+
+async function unwarnCommand(message: GuildMessage, args: string[], client: Client) {
+  if (!ensureModeratorMessage(message, PermissionsBitField.Flags.ManageMessages, 'Manage Messages')) return;
+
+  const resolved = await resolveTargetArgs(message.guild, args);
+  if (!resolved) return replyErr(message, 'No member matched that exactly. Mention them, use their user ID, or type their exact username / display name.');
+  const target = resolved.target;
+  const reason = resolved.rest.join(' ').trim();
+  if (!reason) return replyErr(message, `Usage: \`${config.prefix}unwarn <user> <reason>\``);
+
+  const activeWarn = getActiveCases(message.guild.id, target.id, 'warn')[0];
+  if (!activeWarn) return replyErr(message, `<@${target.id}> has no active warnings.`);
+
+  const updated = revokeCase(activeWarn.id, { moderatorId: message.author.id, reason });
+  if (!updated) return replyErr(message, 'Could not revoke warning record.');
+  await updateCaseLogMessage(message.guild, updated, { clientId: client.user?.id ?? '' });
+
+  await replyV2(
+    message,
+    buildActionPayload({
+      action: 'unwarn',
+      target: toUser(target),
+      reason,
+      guildName: message.guild.name,
+      extraLines: [
+        quoteLine('Updated Record', `Case #${updated.case_number} → \`Revoked\``),
+        quoteLine('Active warnings', countActiveByType(message.guild.id, target.id, 'warn')),
+      ],
+    }),
   );
 }
 
@@ -449,7 +596,8 @@ async function warnCommand(message: GuildMessage, args: string[], client: Client
 }
 
 async function historyCommand(message: GuildMessage, args: string[], client: Client) {
-  const inMutedCmds = Boolean(config.mutedBotCmdsChannelId && message.channelId === config.mutedBotCmdsChannelId);
+  const mutedCmdsId = getGuildConfig(message.guild.id).mutedBotCmdsChannelId;
+  const inMutedCmds = Boolean(mutedCmdsId && message.channelId === mutedCmdsId);
 
   // No target: the caller's own history (members holding the Member role may
   // use this; in the muted-commands channel it is always allowed). A target
@@ -458,7 +606,7 @@ async function historyCommand(message: GuildMessage, args: string[], client: Cli
   let type = 'all';
   if (!args[0]) {
     if (!canSelfView(message.member) && !inMutedCmds) {
-      return replyErr(message, selfViewDeniedText(), 'Lookup denied');
+      return replyErr(message, selfViewDeniedText(message.guild.id), 'Lookup denied');
     }
     target = message.member;
   } else {
@@ -600,13 +748,19 @@ async function warningsCommand(message: GuildMessage, args: string[], client: Cl
         offset: page * WARNINGS_PAGE_SIZE,
       });
       const blocks = rows.map((r) => {
-        const status = r.status === 'active' ? 'Active' : 'Cleared';
+        const status = r.status === 'active' ? 'Active' : r.status === 'revoked' ? 'Revoked' : 'Cleared';
         const reason = truncate(r.reason || 'No reason provided', 150);
         return [
           `● **Warning** (\`#${r.case_number}\`)  ·  ${ts(r.created_at, 'R')}`,
           quoteLine('Status', status),
           quoteLine('Reason', reason),
           quoteLine('Staff', `<@${r.moderator_id}>`),
+          ...(r.status === 'revoked'
+            ? [
+                quoteLine('Revoked by', r.revoked_by ? `<@${r.revoked_by}>` : 'Unknown'),
+                quoteLine('Revoke Reason', truncate(r.revoked_reason || 'No reason provided', 150)),
+              ]
+            : []),
         ].join('\n');
       });
       return buildV2Payload({
@@ -624,22 +778,31 @@ async function warningsCommand(message: GuildMessage, args: string[], client: Cl
     return;
   }
 
-  // clear
-  const activeCount = countActiveByType(message.guild.id, user.id, 'warn');
-  if (!activeCount) {
+  // clear (revoke all active warnings in place with reason)
+  const activeWarns = getActiveCases(message.guild.id, user.id, 'warn');
+  if (!activeWarns.length) {
     return replyInfo(message, 'Warnings', `${user.username} has no active warnings.`);
   }
 
-  setActiveCasesStatus(message.guild.id, user.id, 'warn', 'removed');
-  const caseRow = createCase({
-    guildId: message.guild.id,
-    userId: user.id,
-    moderatorId: message.author.id,
-    type: 'note',
-    reason: `Cleared ${activeCount} active warning(s)${clearReason ? `: ${clearReason}` : ''}`,
-  });
-  await logCase(message.guild, caseRow, { clientId: client.user?.id ?? '' });
-  await replyV2(message, buildCasePayload(caseRow, { clientId: client.user?.id ?? '' }));
+  const revokeReason = clearReason || `Warnings revoked by ${message.author.tag}`;
+  const revokedList = [];
+  for (const w of activeWarns) {
+    const updated = revokeCase(w.id, { moderatorId: message.author.id, reason: revokeReason });
+    if (updated) {
+      revokedList.push(updated);
+      await updateCaseLogMessage(message.guild, updated, { clientId: client.user?.id ?? '' });
+    }
+  }
+  await replyV2(
+    message,
+    buildActionPayload({
+      action: 'unwarn',
+      target: user,
+      reason: revokeReason,
+      guildName: message.guild.name,
+      extraLines: [quoteLine('Updated Records', revokedList.map((c) => `#${c.case_number} → \`Revoked\``).join(', '))],
+    }),
+  );
 }
 
 // ---------- Ticket commands (rename / close / add / remove) ----------
@@ -858,10 +1021,11 @@ async function addselfroleCommand(message: GuildMessage, args: string[]) {
   if (result?.error) return replyErr(message, result.error);
 
   // The channel may not exist yet (panel not installed) - refresh is a no-op then.
-  const panel = await refreshSelfRolesPanelMessage(message.client).catch(() => null);
+  const panel = await refreshSelfRolesPanelMessage(message.client, message.guild.id).catch(() => null);
+  const selfRolesChannelId = getGuildConfig(message.guild.id).selfRoles.channelId;
   const note = panel
-    ? `**Panel:** Refreshed in <#${config.selfRoles.channelId}> (**${result.entries}** role(s))`
-    : isSelfRolesEnabled()
+    ? `**Panel:** Refreshed in <#${selfRolesChannelId}> (**${result.entries}** role(s))`
+    : isSelfRolesEnabled(message.guild.id)
       ? '**Panel:** Could not refresh automatically — run `install` to post it.'
       : '**Panel:** Not posted yet — run `install` to create the self-role channel and post it.';
   return replyOk(
@@ -886,11 +1050,12 @@ async function removeselfroleCommand(message: GuildMessage, args: string[]) {
   if (result?.error) return replyErr(message, result.error);
 
   // The channel may not exist yet (panel not installed) - refresh is a no-op then.
-  const panel = await refreshSelfRolesPanelMessage(message.client).catch(() => null);
+  const panel = await refreshSelfRolesPanelMessage(message.client, message.guild.id).catch(() => null);
+  const selfRolesChannelId = getGuildConfig(message.guild.id).selfRoles.channelId;
   const label = result.name ?? `<@&${roleId}>`;
   const note = panel
-    ? `**Panel:** Refreshed in <#${config.selfRoles.channelId}> (**${result.entries}** role(s) remaining)`
-    : isSelfRolesEnabled()
+    ? `**Panel:** Refreshed in <#${selfRolesChannelId}> (**${result.entries}** role(s) remaining)`
+    : isSelfRolesEnabled(message.guild.id)
       ? '**Panel:** Could not refresh automatically — run `install` to post it.'
       : '**Panel:** Not posted yet — run `install` to post it with the configured roles.';
   return replyOk(
@@ -921,10 +1086,11 @@ async function ticketroleaddCommand(message: GuildMessage, args: string[]) {
   if (result?.error) return replyErr(message, result.error);
   if (!('stats' in result) || !result.stats) return replyErr(message, 'Ticket staff update did not return results.');
 
+  const cfg = getGuildConfig(message.guild.id);
   const lines = [
     `<@&${role.id}> can now view and manage every **open and future** ticket.`,
-    `**Staff roles:** ${ticketStaffRoleIds().map((id) => `<@&${id}>`).join(', ') || '(none)'}` +
-      (config.modRoleId ? ` + <@&${config.modRoleId}> (mod)` : ''),
+    `**Staff roles:** ${ticketStaffRoleIds(message.guild.id).map((id) => `<@&${id}>`).join(', ') || '(none)'}` +
+      (cfg.modRoleId ? ` + <@&${cfg.modRoleId}> (mod)` : ''),
     result.stats.ok
       ? `**Open tickets:** Re-applied to **${result.stats.ok}** ticket(s)${result.stats.failed ? `, **${result.stats.failed}** failed` : ''}`
       : '**Open tickets:** None to update — new tickets receive access on creation.',
@@ -961,7 +1127,7 @@ async function ticketroleremoveCommand(message: GuildMessage, args: string[]) {
   if (result?.error) return replyErr(message, result.error);
   if (!('revoked' in result)) return replyErr(message, 'Ticket staff update did not return results.');
 
-  const remaining = ticketStaffRoleIds();
+  const remaining = ticketStaffRoleIds(message.guild.id);
   const lines = [];
   if (result.revoked) {
     lines.push(`<@&${role.id}> no longer manages tickets.`);
@@ -1066,12 +1232,13 @@ async function setupCommand(message: GuildMessage) {
   if (!role) return replyErr(message, 'Muted role is unavailable.');
   const { ok, failed } = await applyMuteOverwritesAll(message.guild, role);
 
+  const modLogId = getGuildConfig(message.guild.id).modLogChannelId;
   const lines = [
     'Restrictions synchronized across channels.',
     `**Muted role:** <@&${role.id}>`,
     `**Channels updated:** **${ok}**${failed ? ` (${failed} failed)` : ''}`,
-    config.modLogChannelId
-      ? `**Mod log channel:** <#${config.modLogChannelId}>`
+    modLogId
+      ? `**Mod log channel:** <#${modLogId}>`
       : '**Mod log channel:** Not set (add `modLogChannelId` to `config.json`)',
     'New channels are automatically restricted. If the Muted role is deleted, the bot recreates it on the next mute.',
   ];
@@ -1121,9 +1288,9 @@ function helpCommand(message: GuildMessage) {
   const blocks = [
     [
       '**Moderation**',
-      `> \`${p}mute\` <user> [duration] [reason]  ·  \`${p}unmute\` <user> [reason]`,
-      `> \`${p}kick\` <user> [reason]  ·  \`${p}ban\` <user> [duration] [reason]  ·  \`${p}unban\` <id> [reason]`,
-      `> \`${p}warn\` <user> [reason]  ·  \`${p}warnings list|clear\``,
+      `> \`${p}mute\` <user> [duration] <reason>  ·  \`${p}unmute\` <user> <reason>  ·  \`${p}timeout\` <user> <duration|off> [reason]`,
+      `> \`${p}kick\` <user> [reason]  ·  \`${p}ban\` <user> [duration] [reason]  ·  \`${p}unban\` <id> <reason>`,
+      `> \`${p}warn\` <user> [reason]  ·  \`${p}unwarn\` <user> <reason>  ·  \`${p}warnings list|clear\``,
       `> \`${p}puns\` / \`${p}h\` / \`${p}history\` [user] [type]  ·  \`${p}case\` <num> | \`delete\` <num>`,
     ].join('\n'),
     [
@@ -1157,10 +1324,12 @@ function helpCommand(message: GuildMessage) {
 const HANDLERS = {
   mute: muteCommand,
   unmute: unmuteCommand,
+  timeout: timeoutCommand,
   kick: kickCommand,
   ban: banCommand,
   unban: unbanCommand,
   warn: warnCommand,
+  unwarn: unwarnCommand,
   history: historyCommand,
   case: caseCommand,
   warnings: warningsCommand,

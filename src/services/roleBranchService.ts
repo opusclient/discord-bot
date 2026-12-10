@@ -1,4 +1,4 @@
-import { config } from '../config.js';
+import { isConfiguredGuildId } from '../config.js';
 import { withAuthorizedRoleMutation, isMemberUnderAuthorityReview } from './roleIntegrity.js';
 import { getRoleBranches, normalizeMemberRoles, planRoleChange, roleFamily, validateRoleBranchConfig } from './roleBranchPolicy.js';
 import type { RoleOperation } from './roleBranchPolicy.js';
@@ -68,10 +68,11 @@ export async function applyRoleBranchOperation(
       mode,
       fromId: fromRole?.id ?? null,
       toId: toRole?.id ?? null,
+      guildId: interaction.guildId,
       owner: current.id === interaction.guild.ownerId,
       ownerSelfIndependent: current.id === interaction.guild.ownerId &&
         current.id === interaction.user.id && ['add', 'remove'].includes(mode) &&
-        Boolean(toRole && roleFamily(toRole.id) === null),
+        Boolean(toRole && roleFamily(toRole.id, undefined, interaction.guildId) === null),
     });
     const requiredIds = [...new Set([...planned.added, ...planned.removed])];
     const changedRoles: Role[] = [];
@@ -99,7 +100,7 @@ export async function reconcileRoleBranches(
   member: GuildMember,
   { source = 'member-update' }: { source?: string } = {}
 ) {
-  if (!member || member.user?.bot || member.guild.id !== config.guildId ||
+  if (!member || member.user?.bot || !isConfiguredGuildId(member.guild?.id) ||
       member.id === member.guild.ownerId) {
     return { status: 'ignored' };
   }
@@ -109,7 +110,7 @@ export async function reconcileRoleBranches(
     if (isMemberUnderAuthorityReview(member.guild.id, member.id)) return { status: 'authority-review' };
     const fresh = await fetchFresh(member.guild, member.id);
     const current = roleIdsOf(fresh);
-    const plan = normalizeMemberRoles(current);
+    const plan = normalizeMemberRoles(current, { guildId: fresh.guild.id });
     if (!plan.changed) return { status: 'unchanged' };
 
     const roleCache = fresh.guild.roles.cache;
@@ -131,10 +132,14 @@ export async function reconcileRoleBranches(
 }
 
 export async function reconcileAllRoleBranches(guild: Guild) {
-  if (!guild || guild.id !== config.guildId) return { status: 'ignored' };
+  if (!guild || !isConfiguredGuildId(guild.id)) return { status: 'ignored' };
   await guild.roles.fetch();
-  validateRoleBranchConfig(guild.roles.cache, getRoleBranches());
-  const members = await guild.members.fetch();
+  validateRoleBranchConfig(guild.roles.cache, getRoleBranches(guild.id), guild.id);
+  const cachedSize = guild.members.cache?.size ?? 0;
+  const members =
+    cachedSize > 0 && typeof guild.memberCount === 'number' && cachedSize >= guild.memberCount
+      ? guild.members.cache
+      : await guild.members.fetch();
   const result = { scanned: 0, corrected: 0, unchanged: 0, failed: 0 };
   for (const member of members.values()) {
     if (member.user.bot || member.id === guild.ownerId) continue;

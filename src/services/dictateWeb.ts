@@ -40,7 +40,7 @@ type DictateWebSession = {
   version: number;
 };
 
-import { config } from '../config.js';
+import { config, getGuildConfig, isConfiguredGuildId } from '../config.js';
 import {
   canDictate, buildDictateMessage, validateDictateDraft
 } from './dictate.js';
@@ -210,16 +210,17 @@ async function membership(guild: Guild, userId: string) {
 
 async function editorContext(client: Client, session: DictateWebSession) {
   const guild = client.guilds.cache.get(session.guildId);
-  if (!guild || guild.id !== config.guildId) throw new Error('Guild unavailable');
+  if (!guild || !isConfiguredGuildId(guild.id)) throw new Error('Guild unavailable');
+  const cfg = getGuildConfig(guild.id);
   const actor = await membership(guild, session.userId);
   if (!actor) throw new Error('Your permission to use Dictate has changed');
   const bot = guild.members.me ?? await guild.members.fetchMe();
   const channels = [...guild.channels.cache.values()]
     .filter(channel =>
       [ChannelType.GuildText, ChannelType.GuildAnnouncement].includes(channel.type) &&
-      ![config.auditLogChannelId, config.modLogChannelId,
-        config.logChannels?.automodChannelId, config.logChannels?.blacklistChannelId,
-        config.tickets?.logChannelId].includes(channel.id) &&
+      ![cfg.auditLogChannelId, cfg.modLogChannelId,
+        cfg.logChannels?.automodChannelId, cfg.logChannels?.blacklistChannelId,
+        cfg.logChannels?.punishmentChannelId, cfg.tickets?.logChannelId].filter(Boolean).includes(channel.id) &&
       channel.permissionsFor(actor)?.has(PermissionsBitField.Flags.ViewChannel) &&
       channel.permissionsFor(bot)?.has(PermissionsBitField.Flags.SendMessages) &&
       channel.permissionsFor(bot)?.has(PermissionsBitField.Flags.ViewChannel))

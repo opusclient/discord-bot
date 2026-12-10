@@ -1,7 +1,7 @@
 import { visibilityFlags } from './visibility.js';
 import { MessageFlags, PermissionsBitField } from 'discord.js';
 import type { ChatInputCommandInteraction, GuildMember, Guild, Role, Message, PermissionResolvable, EmbedBuilder } from 'discord.js';
-import { config } from '../config.js';
+import { config, getGuildConfig, isConfiguredGuildId } from '../config.js';
 import { errorPayload, isV2Payload, withVisibility } from './embeds.js';
 import type { V2Payload } from './embeds.js';
 
@@ -30,7 +30,7 @@ export async function replyEphemeral(interaction: ChatInputCommandInteraction<'c
 }
 
 export function isConfiguredGuild(guildId: string | null): boolean {
-  return guildId === config.guildId;
+  return isConfiguredGuildId(guildId);
 }
 
 export function isAdministrator(member: GuildMember | null | undefined): boolean {
@@ -38,17 +38,20 @@ export function isAdministrator(member: GuildMember | null | undefined): boolean
 }
 
 export function isModRole(member: GuildMember | null | undefined): boolean {
-  const roles = [config.modRoleId, ...(config.moderatorRoleIds ?? [])].filter(Boolean);
+  const cfg = getGuildConfig(member?.guild?.id);
+  const roles = [cfg.modRoleId, ...(cfg.moderatorRoleIds ?? [])].filter(Boolean);
   return Boolean(member?.roles?.cache && roles.some(id => member.roles.cache.has(id)));
 }
 
 export function isSeniorModerator(member: GuildMember | null | undefined): boolean {
-  const roles = config.seniorModeratorRoleIds ?? [];
+  const cfg = getGuildConfig(member?.guild?.id);
+  const roles = cfg.seniorModeratorRoleIds ?? [];
   return Boolean(member?.roles?.cache && roles.some(id => member.roles.cache.has(id)));
 }
 
 export function isBotController(member: GuildMember | null | undefined): boolean {
-  const ids = config.botControlRoleIds ?? [];
+  const cfg = getGuildConfig(member?.guild?.id);
+  const ids = cfg.botControlRoleIds ?? [];
   const roles = member?.roles as GuildMember['roles'] | string[] | undefined;
   return ids.some(id => Array.isArray(roles) ? roles.includes(id) : Boolean(roles?.cache.has(id)));
 }
@@ -73,14 +76,17 @@ export function isModerator(member: GuildMember | null | undefined): boolean {
 export function canSelfView(member: GuildMember | null | undefined): boolean {
   if (!member) return false;
   if (isModerator(member)) return true;
-  if (config.verifiedRoleId) return member.roles.cache.has(config.verifiedRoleId);
+  const cfg = getGuildConfig(member.guild?.id);
+  if (cfg.verifiedRoleId) return member.roles.cache.has(cfg.verifiedRoleId);
   return true;
 }
 
-export const selfViewDeniedText = () =>
-  config.verifiedRoleId
-    ? `Members can look up only their own moderation record - it needs the <@&${config.verifiedRoleId}> role or a moderator.`
+export const selfViewDeniedText = (guildId?: string | null) => {
+  const cfg = getGuildConfig(guildId);
+  return cfg.verifiedRoleId
+    ? `Members can look up only their own moderation record - it needs the <@&${cfg.verifiedRoleId}> role or a moderator.`
     : 'Members can look up only their own moderation record.';
+};
 
 // Commands can opt out of the moderator-role bypass (modRoleAllowed: false)
 // to require the actual Discord permission.

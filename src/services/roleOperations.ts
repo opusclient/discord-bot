@@ -8,19 +8,21 @@ type ParsedTargets =
   | { ids: string[]; error?: never };
 
 import { MessageFlags, PermissionsBitField } from 'discord.js';
-import { config } from '../config.js';
+import { getGuildConfig } from '../config.js';
 import { errorPayload, truncate, withVisibility } from '../utils/embeds.js';
 import { buildRoleNotification, buildRoleOperationAuditEmbed, buildRoleOperationResult, ROLE_RESULTS_PER_PAGE } from './roleEmbeds.js';
 import { paginateInteraction } from '../utils/paginate.js';
 import { sendModLog } from './log.js';
 import { applyRoleBranchOperation } from './roleBranchService.js';
-import { getRoleBranches, roleFamily } from './roleBranchPolicy.js';
+import { getRoleBranches, isBranchPingRoleId, roleFamily } from './roleBranchPolicy.js';
 import { developmentAccessPermissionError } from './developmentAccess.js';
 import {
   isTeamManagementRole, isManagerPlus, teamManagementPermissionError,
   roleOperationScope
 } from './teamManagement.js';
 import { recordTeamRoleChange } from './teamRoleHistory.js';
+import { syncMemberFromSourceGuild } from './roleSync.js';
+import { announceTeamUpdate, extractPersonnelRoleIds } from './teamUpdates.js';
 import { ensureBotPermissions, ensureModerator, roleAssignabilityError } from '../utils/permissions.js';
 
 export const MAX_ROLE_TARGETS = 50;
@@ -45,11 +47,13 @@ export function targetRoleError(interaction: ChatInputCommandInteraction<'cached
   const self = member.id === interaction.user.id;
   if (member.id === me.id) return 'The bot cannot modify its own roles.';
   if (self) {
-    const managerPlus = interaction.user.id === interaction.guild.ownerId ||
-      interaction.member.roles.cache.has(config.roleBranches.manager);
+    const ownerSelf = interaction.user.id === interaction.guild.ownerId;
+    const cfg = getGuildConfig(interaction.guildId);
+    const managerPlus = ownerSelf ||
+      interaction.member.roles.cache.has(cfg.roleBranches.manager);
     if (!managerPlus) return 'Only Manager or Founder can change their own roles.';
-    if (!['add', 'remove'].includes(mode ?? '') || !toRole || roleFamily(toRole.id) !== null ||
-        isTeamManagementRole(toRole)) {
+    if (!['add', 'remove'].includes(mode ?? '') || !toRole || roleFamily(toRole.id, undefined, interaction.guildId) !== null ||
+        isTeamManagementRole(toRole, interaction.guildId) || (!ownerSelf && isBranchPingRoleId(toRole.id, interaction.guildId))) {
       return 'Manager+ can change only ordinary independent functional roles on themselves, not team ranks or management delegation.';
     }
   }
@@ -68,6 +72,9 @@ export function manageableRoleError(interaction: ChatInputCommandInteraction<'ca
   if (managementError) return managementError;
   const restricted = !indirect && developmentAccessPermissionError(interaction, role);
   if (restricted) return restricted;
+  if (!indirect && isBranchPingRoleId(role.id, interaction.guildId) && interaction.user.id !== interaction.guild.ownerId) {
+    return 'The Staff team ping role is synchronized automatically from branch ranks and cannot be assigned or removed manually.';
+  }
   const error = roleAssignabilityError(interaction.guild, role);
   if (error) return error;
   if (!interaction.guild.members.me) return 'Bot member is unavailable.';
@@ -102,7 +109,7 @@ export async function executeRoleOperation(interaction: ChatInputCommandInteract
   if (managementError) {
     return interaction.editReply(withVisibility(errorPayload(managementError), errFlags));
   }
-  const scope = roleOperationScope(explicitFrom, targetRole);
+  const scope = roleOperationScope(explicitFrom, targetRole, interaction.guildId);
   if (!scope && !isTeamManagementRole(targetRole) && !isTeamManagementRole(explicitFrom) &&
       !(await ensureModerator(interaction, PermissionsBitField.Flags.ManageRoles, 'Manage Roles',
         { modRoleAllowed: false }))) return;
@@ -140,6 +147,7 @@ export async function executeRoleOperation(interaction: ChatInputCommandInteract
       fail(id, name, 'Staff transitions can only be applied to member accounts.');
       continue;
     }
+    const beforePersonnelIds = extractPersonnelRoleIds(interaction.guildId, member.roles.cache.keys());
     try {
       const plan = await applyRoleBranchOperation(interaction, member, {
         mode,
@@ -152,7 +160,7 @@ export async function executeRoleOperation(interaction: ChatInputCommandInteract
           })
           : targetRoleError(interaction, current, { mode, toRole: targetRole })
       });
-      const branches = getRoleBranches();
+      const branches = getRoleBranches(interaction.guildId);
       const rankedIds = [...branches.staff, ...branches.development];
       const regularMember = !rankedIds.some(roleId => plan.roles.has(roleId));
       const record: RoleOperationRecord = {
@@ -183,6 +191,32 @@ export async function executeRoleOperation(interaction: ChatInputCommandInteract
         }
       }
       outcome.success.push(id);
+      const afterPersonnelIds = extractPersonnelRoleIds(interaction.guildId, plan.roles);
+      const addedPersonnel = afterPersonnelIds.filter(rid => !beforePersonnelIds.includes(rid));
+      const removedPersonnel = beforePersonnelIds.filter(rid => !afterPersonnelIds.includes(rid));
+      await announceTeamUpdate({
+        guild: interaction.guild,
+        userId: id,
+        avatarUrl: typeof member.user?.displayAvatarURL === 'function' ? member.user.displayAvatarURL({ size: 256 }) : null,
+        beforeIds: beforePersonnelIds,
+        addedIds: addedPersonnel,
+        removedIds: removedPersonnel,
+        currentIds: afterPersonnelIds,
+        mode,
+        actorId: interaction.user.id,
+        reason,
+      }).catch((err) =>
+        console.warn('[team-updates] Role operation announcement failed:', id, err instanceof Error ? err.message : String(err)),
+      );
+      const updatedSourceMember = await interaction.guild.members.fetch({ user: id, force: true, cache: true }).catch(() => member);
+      await syncMemberFromSourceGuild(interaction.guild, id, {
+        client: interaction.client,
+        sourceMember: updatedSourceMember,
+        actorId: interaction.user.id,
+        reason: `Cross-guild sync after /${mode}`,
+      }).catch((err) =>
+        console.warn('[role-sync] Post-operation sync failed:', id, err instanceof Error ? err.message : String(err)),
+      );
       try {
         await member.user.send(buildRoleNotification({
           member,

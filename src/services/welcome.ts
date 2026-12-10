@@ -1,7 +1,7 @@
 // Welcome card posted in the configured channel when a human member joins.
 // Style: our own embed (no emoji) - mention line, rules reminder, details
 // block (user ID, verification status / role, join date) and the live member count.
-import { config } from '../config.js';
+import { getGuildConfig } from '../config.js';
 import type { GuildMember } from 'discord.js';
 import type { CaseRecord } from '../db.js';
 import { COLORS, TYPE_META } from '../constants.js';
@@ -9,19 +9,26 @@ import { baseEmbed, rel, truncate, ts } from '../utils/embeds.js';
 import { isVerifyEnabled } from './verify.js';
 
 export function buildWelcomeCard(member: GuildMember, { verifyChannelName = null }: { verifyChannelName?: string | null } = {}) {
+  const cfg = getGuildConfig(member.guild?.id);
   const memberCount = member.guild.memberCount;
-  const roleLine = isVerifyEnabled()
-    ? `Status   · Awaiting verification (press Verify in #${verifyChannelName || config.verify?.channelName || 'verify'})`
-    : `Role     · ${config.verifiedRoleName || 'Verified'} (auto-assigned)`;
+  const verifyEnabled = isVerifyEnabled(member.guild?.id);
+  const roleLine = verifyEnabled
+    ? `Status   · Awaiting verification (press Verify in #${verifyChannelName || cfg.verify?.channelName || 'verify'})`
+    : `Role     · ${cfg.verifiedRoleName || 'Verified'} (auto-assigned)`;
   // With verification enabled the card points newcomers at the verify channel.
-  const verifyLine = isVerifyEnabled() && config.verify?.channelId
-    ? `<#${config.verify.channelId}> is where you complete verification to unlock Opus community and product channels.`
+  const verifyLine = verifyEnabled && cfg.verify?.channelId
+    ? `<#${cfg.verify.channelId}> is where you complete verification to unlock Opus community and product channels.`
     : null;
+  const rulesChannel = member.guild.channels.cache.get('1566418277423513670') ??
+    member.guild.channels.cache.find((c) => c.name === 'rules');
+  const introLine = rulesChannel
+    ? `Please read <#${rulesChannel.id}> and enjoy your stay.`
+    : 'Please review the server rules and enjoy your stay.';
   return baseEmbed(COLORS.success)
     .setTitle(`Welcome, ${member.user.username}`)
     .setDescription(
       [
-        'Please read <#1566418277423513670> and enjoy your stay.',
+        introLine,
         verifyLine,
         '',
         '**[ • ] Details**',
@@ -40,7 +47,8 @@ export function buildWelcomeCard(member: GuildMember, { verifyChannelName = null
 
 // Sends the welcome card; silently skipped when disabled or the channel is gone.
 export async function sendWelcome(member: GuildMember) {
-  const channelId = config.welcome?.channelId;
+  const cfg = getGuildConfig(member.guild?.id);
+  const channelId = cfg.welcome?.channelId;
   if (!channelId || member.user.bot) return;
 
   const channel = await member.guild.channels.fetch(channelId).catch(() => null);
@@ -48,8 +56,8 @@ export async function sendWelcome(member: GuildMember) {
 
   // With verification enabled the card points the new member at the verify channel.
   let verifyChannelName = null;
-  if (isVerifyEnabled()) {
-    verifyChannelName = (await member.guild.channels.fetch(config.verify.channelId).catch(() => null))?.name ?? null;
+  if (isVerifyEnabled(member.guild?.id)) {
+    verifyChannelName = (await member.guild.channels.fetch(cfg.verify.channelId).catch(() => null))?.name ?? null;
   }
 
   const card = buildWelcomeCard(member, { verifyChannelName });
@@ -77,7 +85,13 @@ export function buildPunishmentArrivalCard(member: GuildMember, caseRow: CaseRec
   }
 
   return baseEmbed(meta.color)
-    .setTitle(caseRow.type === 'ban' ? 'Ban Re-applied' : 'Mute Re-applied')
+    .setTitle(
+      caseRow.type === 'ban'
+        ? 'Ban Re-applied'
+        : caseRow.type === 'timeout'
+          ? 'Timeout Re-applied'
+          : 'Mute Re-applied',
+    )
     .setDescription(lines.join('\n'))
     .setThumbnail(member.user.displayAvatarURL({ size: 256 }))
     .setFooter({
@@ -88,7 +102,7 @@ export function buildPunishmentArrivalCard(member: GuildMember, caseRow: CaseRec
 }
 
 export async function sendPunishmentArrival(member: GuildMember, caseRow: CaseRecord) {
-  const channelId = config.welcome?.channelId;
+  const channelId = getGuildConfig(member.guild?.id).welcome?.channelId;
   if (!channelId || member.user.bot) return null;
 
   const channel = await member.guild.channels.fetch(channelId).catch(() => null);

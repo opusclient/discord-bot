@@ -1,4 +1,4 @@
-import { config } from '../config.js';
+import { getGuildConfig } from '../config.js';
 import { COLORS } from '../constants.js';
 import { createCase, hideCase } from '../db.js';
 import { applyMute } from '../services/mutes.js';
@@ -10,13 +10,19 @@ import { onTrapCaught } from '../services/trap.js';
 import { buildAuditEmbed, truncate } from '../utils/embeds.js';
 import type { Client, Message } from 'discord.js';
 
-// Handles messages posted in the "do not type" channel (used to catch bots/selfbots).
-// config.doNotType.action: "kick" (default) | "alert" | "mute" | "ban".
+export const HONEYPOT_REASON = 'Suspected compromised account — create an appeal ticket if this was a mistake.';
+
+// Handles messages posted in the "do not type" honeypot channel (catches compromised accounts,
+// including staff accounts, as well as selfbots/spambots).
+// config.doNotType.action: "kick_mute" (mute perm + kick) | "kick" | "mute" | "ban" | "alert".
 export async function handleDoNotType(message: Message<true>, client: Client) {
   const guild = message.guild;
+  const cfg = getGuildConfig(guild.id);
   const isBotAuthor = message.author.bot;
-  const configuredAction = String(config.doNotType?.action ?? 'kick').toLowerCase();
-  const action = !isBotAuthor && ['mute', 'kick', 'ban'].includes(configuredAction) ? configuredAction : 'alert';
+  const configuredAction = String(cfg.doNotType?.action ?? 'kick_mute').toLowerCase();
+  const isOwner = message.author.id === guild.ownerId;
+  const allowedActions = ['mute', 'kick', 'kick_mute', 'ban'];
+  const action = !isBotAuthor && !isOwner && allowedActions.includes(configuredAction) ? configuredAction : 'alert';
 
   const fields = [
     { name: 'Author', value: `${message.author} (${message.author.id})`, inline: true },
@@ -24,40 +30,128 @@ export async function handleDoNotType(message: Message<true>, client: Client) {
   ];
   const preview = message.content ? `> ${truncate(message.content, 500)}` : '(no text content)';
   const description = [
-    `<@${message.author.id}> posted a message in the do-not-type channel.`,
+    `<@${message.author.id}> posted a message in the do-not-type honeypot channel.`,
     preview,
     `[Jump to message](${message.url})`,
   ].join('\n');
 
-  // Optional automatic action (skipped for real bot accounts - alert only).
-  if (action !== 'alert') {
+  const statActions: string[] = [];
+  const botId = client.user?.id ?? '';
+
+  if (isOwner && allowedActions.includes(configuredAction)) {
+    fields.push({ name: 'Action', value: 'Alert only (Discord forbids auto-enforcing against the Server Owner)', inline: true });
+  } else if (action !== 'alert') {
     try {
-      const member = await guild.members.fetch(message.author.id).catch(() => null);
-      if (action === 'mute' && member) {
-        const { caseRow } = await applyMute(guild, member, {
-          moderatorId: (client.user?.id ?? ''),
-          reason: 'Posted in the do-not-type channel',
-          durationMs: null,
-          clientId: (client.user?.id ?? ''),
+      const member = await guild.members.fetch({ user: message.author.id, force: true, cache: true }).catch(() => null);
+
+      if (action === 'kick_mute' && member) {
+        let muteCaseNumber: number | null = null;
+        try {
+          const { caseRow } = await applyMute(guild, member, {
+            moderatorId: botId,
+            reason: HONEYPOT_REASON,
+            durationMs: null,
+            clientId: botId,
+            dm: false,
+          });
+          muteCaseNumber = caseRow.case_number;
+          statActions.push('muted');
+          fields.push({ name: 'Permanent Mute', value: `Applied (Case #${caseRow.case_number})`, inline: true });
+        } catch (muteErr) {
+          console.error('[doNotType] Permanent mute failed:', muteErr instanceof Error ? muteErr.message : String(muteErr));
+          fields.push({ name: 'Permanent Mute', value: `Failed: ${muteErr instanceof Error ? muteErr.message : String(muteErr)}`, inline: true });
+        }
+
+        const kickCase = createCase({
+          guildId: guild.id,
+          userId: member.id,
+          moderatorId: botId,
+          type: 'kick',
+          reason: HONEYPOT_REASON,
         });
+
+        // DM before kick while the bot shares a guild with the member.
+        const noticed = await sendKickNotice({
+          member,
+          guild,
+          caseNumber: kickCase.case_number,
+          mutedPerm: muteCaseNumber !== null,
+          muteCaseNumber,
+          reason: HONEYPOT_REASON,
+        });
+
+        let kicked = false;
+        try {
+          await member.kick(`Case #${kickCase.case_number} | ${HONEYPOT_REASON}`.slice(0, 512));
+          kicked = true;
+          statActions.push('kicked');
+          await logCase(guild, kickCase, { clientId: botId });
+          fields.push({ name: 'Kick', value: `Kicked (Case #${kickCase.case_number})`, inline: true });
+        } catch (kickErr) {
+          hideCase(kickCase.id);
+          console.error('[doNotType] Kick failed:', kickErr instanceof Error ? kickErr.message : String(kickErr));
+          fields.push({ name: 'Kick', value: `Failed: ${kickErr instanceof Error ? kickErr.message : String(kickErr)}`, inline: true });
+        }
+
+        fields.push({
+          name: 'Notice',
+          value: noticed
+            ? `${cfg.botName} notified the user by DM with appeal instructions.`
+            : 'DM delivery failed - the user could not be notified.',
+          inline: true,
+        });
+
+        const purgeMinutes = Number(cfg.doNotType?.purgeMinutes ?? 30);
+        if (purgeMinutes > 0 && (kicked || muteCaseNumber !== null)) {
+          const purge = await purgeRecentMessages(guild, member.id, {
+            windowMs: purgeMinutes * 60 * 1000,
+          }).catch((err) => {
+            console.error('[doNotType] Message purge failed:', (err instanceof Error ? err.message : String(err)));
+            return null;
+          });
+          if (purge && !purge.skipped) {
+            fields.push({
+              name: 'History cleanup',
+              value: `Deleted ${purge.deleted} message(s) from the last ${purgeMinutes} minutes in ${purge.channels} channel(s).`,
+              inline: false,
+            });
+          } else if (!purge) {
+            fields.push({
+              name: 'History cleanup',
+              value: 'Failed - the bot needs the Manage Messages permission on the affected channels.',
+              inline: false,
+            });
+          }
+        }
+      } else if (action === 'mute' && member) {
+        const { caseRow } = await applyMute(guild, member, {
+          moderatorId: botId,
+          reason: HONEYPOT_REASON,
+          durationMs: null,
+          clientId: botId,
+        });
+        statActions.push('muted');
         fields.push({ name: 'Action', value: `Muted (Case #${caseRow.case_number})`, inline: true });
       } else if (action === 'kick' && member) {
         const caseRow = createCase({
           guildId: guild.id,
           userId: member.id,
-          moderatorId: (client.user?.id ?? ''),
+          moderatorId: botId,
           type: 'kick',
-          reason: 'Posted in the do-not-type channel',
+          reason: HONEYPOT_REASON,
         });
 
-        // DM the rejoin notice before the kick - without a shared server the
-        // DM would be impossible afterwards.
-        const noticed = await sendKickNotice({ member, guild, caseNumber: caseRow.case_number });
+        const noticed = await sendKickNotice({ member, guild, caseNumber: caseRow.case_number, reason: HONEYPOT_REASON });
 
-        await member.kick(`Case #${caseRow.case_number} | Posted in the do-not-type channel`);
+        try {
+          await member.kick(`Case #${caseRow.case_number} | ${HONEYPOT_REASON}`.slice(0, 512));
+        } catch (err) {
+          hideCase(caseRow.id);
+          throw err;
+        }
 
-        // Wipe the user's chat history from the configured window, server-wide.
-        const purgeMinutes = Number(config.doNotType?.purgeMinutes ?? 30);
+        statActions.push('kicked');
+        const purgeMinutes = Number(cfg.doNotType?.purgeMinutes ?? 30);
         const purge = await purgeRecentMessages(guild, member.id, {
           windowMs: purgeMinutes * 60 * 1000,
         }).catch((err) => {
@@ -65,12 +159,12 @@ export async function handleDoNotType(message: Message<true>, client: Client) {
           return null;
         });
 
-        await logCase(guild, caseRow, { clientId: (client.user?.id ?? '') });
+        await logCase(guild, caseRow, { clientId: botId });
         fields.push({ name: 'Action', value: `Kicked (Case #${caseRow.case_number})`, inline: true });
         fields.push({
           name: 'Notice',
           value: noticed
-            ? `${config.botName} notified the user by DM with the rejoin link.`
+            ? `${cfg.botName} notified the user by DM with the rejoin link.`
             : 'DM delivery failed - the user could not be notified.',
           inline: true,
         });
@@ -91,25 +185,25 @@ export async function handleDoNotType(message: Message<true>, client: Client) {
         const caseRow = createCase({
           guildId: guild.id,
           userId: message.author.id,
-          moderatorId: (client.user?.id ?? ''),
+          moderatorId: botId,
           type: 'ban',
-          reason: 'Posted in the do-not-type channel',
+          reason: HONEYPOT_REASON,
         });
-        // DM before the ban: after it the bot may no longer share a guild with the user.
         await sendPunishmentDm(message.author, {
           guild,
           caseRow,
-          clientId: (client.user?.id ?? ''),
+          clientId: botId,
         });
         try {
           await guild.bans.create(message.author.id, {
-            reason: `Case #${caseRow.case_number} | Posted in the do-not-type channel`,
+            reason: `Case #${caseRow.case_number} | ${HONEYPOT_REASON}`.slice(0, 512),
           });
         } catch (err) {
           hideCase(caseRow.id);
           throw err;
         }
-        await logCase(guild, caseRow, { clientId: (client.user?.id ?? '') });
+        statActions.push('banned');
+        await logCase(guild, caseRow, { clientId: botId });
         fields.push({ name: 'Action', value: `Banned (Case #${caseRow.case_number})`, inline: true });
       }
     } catch (err) {
@@ -118,18 +212,17 @@ export async function handleDoNotType(message: Message<true>, client: Client) {
     }
   }
 
-  const content = config.modRoleId ? `<@&${config.modRoleId}>` : undefined;
+  const content = cfg.modRoleId ? `<@&${cfg.modRoleId}>` : undefined;
   await sendAutoModLog(
     guild,
     buildAuditEmbed({
-      title: 'Do-Not-Type Channel Alert',
+      title: 'Do-Not-Type Honeypot Alert',
       description,
       color: COLORS.error,
       fields,
     }),
-    { content, allowedMentions: config.modRoleId ? { parse: [], roles: [config.modRoleId] } : { parse: [] } },
+    { content, allowedMentions: cfg.modRoleId ? { parse: [], roles: [cfg.modRoleId] } : { parse: [] } },
   );
 
-  // Update the persistent warning message counters.
-  await onTrapCaught(message, action, client);
+  await onTrapCaught(message, statActions, client);
 }

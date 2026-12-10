@@ -1,4 +1,4 @@
-import { config } from '../config.js';
+import { getGuildConfig, isConfiguredGuildId } from '../config.js';
 import type { Guild, GuildMember, Collection } from 'discord.js';
 
 type NicknameState = { base_nickname: string | null; last_applied: string };
@@ -30,12 +30,13 @@ const deleteState = db.prepare('DELETE FROM managed_staff_nicknames WHERE guild_
 const pending = new Map<string, ReturnType<typeof reconcileOne>>();
 
 async function reconcileOne(member: GuildMember) {
-  if (!config.nicknames?.enabled || !member || member.user?.bot || member.guild?.id !== config.guildId) {
+  const cfg = getGuildConfig(member?.guild?.id);
+  if (!cfg.nicknames?.enabled || !member || member.user?.bot || !isConfiguredGuildId(member.guild?.id)) {
     return { status: 'ignored' };
   }
 
   const saved = (getState.get(member.guild.id, member.id) as unknown as NicknameState | undefined) ?? null;
-  const prefix = roleNicknamePrefix(member, config.nicknames);
+  const prefix = roleNicknamePrefix(member, cfg.nicknames);
   const existing = member.nickname ?? null;
 
   if (!prefix) {
@@ -58,7 +59,7 @@ async function reconcileOne(member: GuildMember) {
     if (base === '') base = null;
   }
 
-  const target = calculateRoleNickname(member, config.nicknames, base);
+  const target = calculateRoleNickname(member, cfg.nicknames, base);
   if (!target) return { status: 'ignored', reason: 'empty-base' };
   if (member.id === member.guild.ownerId || member.manageable === false) {
     return { status: 'blocked', reason: member.id === member.guild.ownerId ? 'guild-owner' : 'role-hierarchy', desired: target };
@@ -86,7 +87,8 @@ export async function syncStaffNickname(member: GuildMember) {
 
 export async function reconcileStaffNicknames(guild: Guild) {
   const result = { scanned: 0, updated: 0, restored: 0, unchanged: 0, blocked: 0, failed: 0 };
-  if (!config.nicknames?.enabled || guild.id !== config.guildId) return result;
+  const cfg = getGuildConfig(guild.id);
+  if (!cfg.nicknames?.enabled || !isConfiguredGuildId(guild.id)) return result;
   let after: string | undefined;
   for (let page = 0; page < 20; page++) {
     const members: Collection<string, GuildMember> = await guild.members.list({ limit: 1000, ...(after ? { after } : {}) });
@@ -94,7 +96,7 @@ export async function reconcileStaffNicknames(guild: Guild) {
     for (const member of members.values()) {
       if (member.user.bot) continue;
       result.scanned++;
-      if (!roleNicknamePrefix(member, config.nicknames) &&
+      if (!roleNicknamePrefix(member, cfg.nicknames) &&
           !getState.get(guild.id, member.id)) {
         continue;
       }

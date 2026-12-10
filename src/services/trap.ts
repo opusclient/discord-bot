@@ -1,37 +1,67 @@
-// Do-not-type trap: keeps a persistent "Warning" message with live counter buttons
-// in the configured channel (caught/muted/kicked/banned counters, no emoji).
-import { ActionRowBuilder, ButtonBuilder, ButtonStyle } from 'discord.js';
-import { config } from '../config.js';
-import type { Guild, Client, Message, GuildChannel, Role } from 'discord.js';
+// Do-not-type honeypot: keeps a Components V2 "Do Not Type Here" panel with live counter
+// buttons in the configured channel (caught/muted/kicked/banned counters, no emoji).
+import {
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  ContainerBuilder,
+  MessageFlags,
+  SectionBuilder,
+  SeparatorBuilder,
+  SeparatorSpacingSize,
+  TextDisplayBuilder,
+  ThumbnailBuilder,
+} from 'discord.js';
+import { getGuildConfig } from '../config.js';
+import type { Guild, Client, Message, GuildChannel } from 'discord.js';
 import { COLORS } from '../constants.js';
 import { bumpTrapStat, getInstallMessage, getTrapStats, setInstallMessage } from '../db.js';
-import { baseEmbed } from '../utils/embeds.js';
 
 export const TRAP_MESSAGE_KEY = 'trap';
 
-const ACTION_VERBS = { mute: 'muted', kick: 'kicked', ban: 'banned' };
-
 // Counter buttons (order matters). "caught" is always shown; action counters appear once used.
-const STAT_BUTTONS = [
+const STAT_BUTTONS: Array<[string, string]> = [
   ['caught', 'Caught'],
   ['muted', 'Muted'],
   ['kicked', 'Kicked'],
   ['banned', 'Banned'],
 ];
 
-function buildTrapPayload(guild: Guild, stats: Record<string, number>) {
-  const action = String(config.doNotType?.action ?? 'kick').toLowerCase();
-  const verb = ACTION_VERBS[action as keyof typeof ACTION_VERBS];
+export function buildTrapPayload(
+  guild: Guild,
+  stats: Record<string, number>,
+): { components: ContainerBuilder[]; flags: MessageFlags.IsComponentsV2; allowedMentions: { parse: [] } } {
+  const cfg = getGuildConfig(guild.id);
+  const action = String(cfg.doNotType?.action ?? 'kick_mute').toLowerCase();
+  const enforcementText = action === 'kick_mute'
+    ? '**Permanent Mute + Kick**'
+    : action === 'kick'
+      ? '**Kick**'
+      : action === 'mute'
+        ? '**Permanent Mute**'
+        : action === 'ban'
+          ? '**Ban**'
+          : '**Staff Review Alert**';
+  const purgeMinutes = Number(cfg.doNotType?.purgeMinutes ?? 30);
 
-  const lines = ['**DO NOT POST MESSAGES IN THIS CHANNEL,**'];
-  if (verb) lines.push(`**you will be ${verb} from ${guild.name} if you do so!**`);
-  else lines.push('**you will be dealt with by our staff if you do so!**');
-  lines.push('', 'This channel is used to catch bots that spam our server.');
+  const iconUrl = guild.iconURL?.({ size: 256 }) ?? null;
+  const headerText = [
+    '-# OPUS CLIENT  ·  AUTOMATED HONEYPOT',
+    '## Do Not Type Here',
+    'This restricted channel is an active security honeypot designed to catch compromised accounts, selfbots, and spambots.',
+  ].join('\n');
 
-  const embed = baseEmbed(COLORS.warn)
-    .setTitle('Warning')
-    .setDescription(lines.join('\n'))
-    .setFooter({ text: guild.name });
+  const detailsText = [
+    '**AUTOMATED ENFORCEMENT**',
+    `> • Any message posted here triggers an immediate ${enforcementText}.`,
+    ...(purgeMinutes > 0 && (action === 'kick_mute' || action === 'kick')
+      ? [`> • Recent messages sent by the account across **${guild.name}** (${purgeMinutes}m window) are purged automatically.`]
+      : []),
+    '> • Applies to **all members and staff accounts** without exception.',
+  ].join('\n');
+
+  const footerText =
+    '-# If your account was compromised and triggered this trap, secure your Discord account first, rejoin, and create an appeal ticket in Support.';
 
   const metrics = STAT_BUTTONS.filter(([key]) => key === 'caught' || (stats[key] ?? 0) > 0);
   const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
@@ -39,19 +69,46 @@ function buildTrapPayload(guild: Guild, stats: Record<string, number>) {
       new ButtonBuilder()
         .setCustomId(`trap_stat_${key}`)
         .setLabel(`${label}: ${stats[key] ?? 0}`)
-        .setStyle(ButtonStyle.Primary),
+        .setStyle(ButtonStyle.Secondary),
     ),
   );
 
-  return { embeds: [embed], components: metrics.length ? [row] : [] };
+  const container = new ContainerBuilder().setAccentColor(COLORS.error);
+  if (iconUrl) {
+    container.addSectionComponents(
+      new SectionBuilder()
+        .addTextDisplayComponents(new TextDisplayBuilder().setContent(headerText))
+        .setThumbnailAccessory(new ThumbnailBuilder().setURL(iconUrl)),
+    );
+  } else {
+    container.addTextDisplayComponents(new TextDisplayBuilder().setContent(headerText));
+  }
+
+  container
+    .addSeparatorComponents(new SeparatorBuilder().setDivider(true).setSpacing(SeparatorSpacingSize.Small))
+    .addTextDisplayComponents(new TextDisplayBuilder().setContent(detailsText))
+    .addSeparatorComponents(new SeparatorBuilder().setDivider(true).setSpacing(SeparatorSpacingSize.Small))
+    .addTextDisplayComponents(new TextDisplayBuilder().setContent(footerText));
+
+  if (metrics.length) {
+    container.addActionRowComponents(row);
+  }
+
+  return {
+    components: [container],
+    flags: MessageFlags.IsComponentsV2,
+    allowedMentions: { parse: [] },
+  };
 }
 
-// Edits the stored warning message, or posts a new one when missing. Safe to call often.
-export async function refreshTrapMessage(client: Client) {
-  const channelId = config.doNotType?.channelId;
+// Edits the stored Components V2 trap panel, or replaces legacy/missing panels cleanly.
+export async function refreshTrapMessage(client: Client, targetGuildId?: string | null) {
+  const guildId = targetGuildId ?? getGuildConfig().guildId;
+  const cfg = getGuildConfig(guildId);
+  const channelId = cfg.doNotType?.channelId;
   if (!channelId) return null;
 
-  const guild = client.guilds.cache.get(config.guildId);
+  const guild = client.guilds.cache.get(guildId);
   if (!guild) return null;
 
   const channel = await guild.channels.fetch(channelId).catch(() => null);
@@ -63,11 +120,17 @@ export async function refreshTrapMessage(client: Client) {
   const payload = buildTrapPayload(guild, getTrapStats(guild.id));
   const stored = getInstallMessage(guild.id, TRAP_MESSAGE_KEY);
 
-  if (stored?.message_id) {
+  if (stored?.message_id && stored.channel_id === channel.id) {
     const message = await channel.messages.fetch(stored.message_id).catch(() => null);
     if (message && message.author.id === client.user?.id) {
-      await message.edit(payload).catch(() => {});
-      return message;
+      if (message.flags?.has?.(MessageFlags.IsComponentsV2)) {
+        await message.edit(payload).catch(() => {});
+        return message;
+      }
+      const upgraded = await channel.send(payload);
+      setInstallMessage(guild.id, TRAP_MESSAGE_KEY, channel.id, upgraded.id);
+      await message.delete().catch(() => {});
+      return upgraded;
     }
   }
 
@@ -76,19 +139,36 @@ export async function refreshTrapMessage(client: Client) {
   return sent;
 }
 
-// Called every time someone triggers the trap: updates counters then refreshes the message.
-export async function onTrapCaught(message: Message<true>, actionTaken: string | null, client: Client): Promise<void> {
+// Called every time someone triggers the trap: updates counters then refreshes the panel.
+export async function onTrapCaught(
+  message: Pick<Message<true>, 'guild'>,
+  actionsTaken: string | string[] | null,
+  client: Client,
+): Promise<void> {
   const guildId = message.guild.id;
   bumpTrapStat(guildId, 'caught');
-  if (actionTaken && actionTaken !== 'alert') bumpTrapStat(guildId, actionTaken);
-  await refreshTrapMessage(client).catch((err) => console.error('[trap] Refresh failed:', (err instanceof Error ? err.message : String(err))));
+  const list = Array.isArray(actionsTaken) ? actionsTaken : actionsTaken ? [actionsTaken] : [];
+  for (const key of list) {
+    if (key && key !== 'alert') bumpTrapStat(guildId, key);
+  }
+  await refreshTrapMessage(client, guildId).catch((err) => console.error('[trap] Refresh failed:', (err instanceof Error ? err.message : String(err))));
 }
 
-// The do-not-type channel must stay open to everyone - @everyone gets an explicit allow so
-// bots, selfbots and people without any role (no Member yet) can still be caught typing there.
+// The do-not-type channel stays open to everyone (including unverified members & staff)
+// while blocking file uploads, embeds, reactions, threads, and mass pings.
 export function trapEveryoneOptions(channel: GuildChannel) {
   if (channel.isVoiceBased()) return { ViewChannel: true, Connect: true, SendMessages: true };
-  return { ViewChannel: true, SendMessages: true, ReadMessageHistory: true };
+  return {
+    ViewChannel: true,
+    SendMessages: true,
+    ReadMessageHistory: true,
+    AttachFiles: false,
+    EmbedLinks: false,
+    AddReactions: false,
+    MentionEveryone: false,
+    CreatePublicThreads: false,
+    CreatePrivateThreads: false,
+  };
 }
 
 export async function applyTrapOpenOverwrite(channel: GuildChannel, reason: string = 'Keep the do-not-type channel open to everyone') {
@@ -96,9 +176,10 @@ export async function applyTrapOpenOverwrite(channel: GuildChannel, reason: stri
   const guild = channel.guild;
   await channel.permissionOverwrites.edit(guild.roles.everyone, trapEveryoneOptions(channel), { reason });
 
-  // The bot itself keeps posting/refreshing the Warning sticker (never @everyone - that is the allow).
+  // The bot itself keeps posting/refreshing the Components V2 trap panel.
+  const botRoleId = getGuildConfig(guild.id).botRoleId;
   const botRole =
-    (config.botRoleId ? guild.roles.cache.get(config.botRoleId) : null) ?? guild.members.me?.roles.highest ?? null;
+    (botRoleId ? guild.roles.cache.get(botRoleId) : null) ?? guild.members.me?.roles.highest ?? null;
   if (botRole && botRole.id !== guild.id) {
     await channel.permissionOverwrites.edit(
       botRole,

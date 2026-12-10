@@ -1,4 +1,4 @@
-import { config } from '../config.js';
+import { getGuildConfig } from '../config.js';
 import type { Guild, User, Message } from 'discord.js';
 
 type BoostRecordInput = { guildId: string; sourceId: string; userId: string; occurredAt: number };
@@ -46,7 +46,7 @@ function completeRecord(guildId: string, sourceId: string, channelId: string, me
 }
 
 async function announce({ guild, sourceId, user, occurredAt, noticeCount = null }: AnnounceInput) {
-  const channelId = config.boosts?.channelId;
+  const channelId = getGuildConfig(guild.id).boosts?.channelId;
   if (!channelId || !user?.id) return { skipped: 'not-configured' };
   const id = guild.id + ':' + sourceId;
   if (inflight.has(id)) return { skipped: 'in-progress' };
@@ -81,7 +81,8 @@ async function announce({ guild, sourceId, user, occurredAt, noticeCount = null 
 }
 
 export async function processBoostSystemMessage(message: Message<true>) {
-  if (!isBoostSystemMessage(message, config.boosts?.channelId)) {
+  const channelId = getGuildConfig(message.guildId).boosts?.channelId;
+  if (!isBoostSystemMessage(message, channelId)) {
     return { skipped:'not-boost' };
   }
   const result = await announce({

@@ -1,10 +1,10 @@
 import { withAuthorizedRoleMutation } from './roleIntegrity.js';
-import { config } from '../config.js';
+import { getGuildConfig } from '../config.js';
 import type { Client } from 'discord.js';
 import { COLORS } from '../constants.js';
 import { getActiveTempCases, getCaseById, setCaseStatus } from '../db.js';
 import { buildAuditEmbed } from '../utils/embeds.js';
-import { sendAutoModLog } from './log.js';
+import { sendAutoModLog, updateCaseLogMessage } from './log.js';
 
 const MAX_TIMEOUT = 2 ** 31 - 1; // setTimeout limit (~24.8 days)
 let client: Client | null = null;
@@ -30,7 +30,7 @@ export function cancelCaseTimer(caseId: number): void {
 function arm(caseId: number): void {
   cancelCaseTimer(caseId);
   const row = getCaseById(caseId);
-  if (!row || row.status !== 'active' || !row.expires_at || !['mute', 'ban'].includes(row.type)) return;
+  if (!row || row.status !== 'active' || !row.expires_at || !['mute', 'timeout', 'ban'].includes(row.type)) return;
 
   const delay = row.expires_at - Date.now();
   const wait = Math.max(Math.min(delay, MAX_TIMEOUT), 1);
@@ -44,6 +44,7 @@ function arm(caseId: number): void {
       console.error(`[scheduler] Failed to process expiry of case #${row.case_number}:`, err),
     );
   }, wait);
+  timer.unref?.();
   timers.set(caseId, timer);
 }
 
@@ -61,8 +62,9 @@ async function handleExpiry(caseId: number): Promise<void> {
   if (row.type === 'mute') {
     const member = await guild.members.fetch(row.user_id).catch(() => null);
     if (member) {
-      if (config.muteRoleId && member.roles.cache.has(config.muteRoleId)) {
-        await withAuthorizedRoleMutation(member, { action: 'remove', roles: config.muteRoleId, reason: `Mute expired - Case #${row.case_number}` }).catch((err) => {
+      const muteRoleId = getGuildConfig(guild.id).muteRoleId;
+      if (muteRoleId && member.roles.cache.has(muteRoleId)) {
+        await withAuthorizedRoleMutation(member, { action: 'remove', roles: muteRoleId, reason: `Mute expired - Case #${row.case_number}` }).catch((err) => {
           note = ` (failed to remove role: ${(err instanceof Error ? err.message : String(err))})`;
         });
       }
@@ -70,11 +72,26 @@ async function handleExpiry(caseId: number): Promise<void> {
       note = ' (member left the server)';
     }
     setCaseStatus(caseId, 'expired');
+    await updateCaseLogMessage(guild, getCaseById(caseId), { clientId: client?.user?.id ?? null });
     await sendAutoModLog(
       guild,
       buildAuditEmbed({
         title: `Mute Expired - Case #${row.case_number}`,
         description: `Automatically removed the mute for <@${row.user_id}>.${note}`,
+        color: COLORS.gray,
+      }),
+    );
+    return;
+  }
+
+  if (row.type === 'timeout') {
+    setCaseStatus(caseId, 'expired');
+    await updateCaseLogMessage(guild, getCaseById(caseId), { clientId: client?.user?.id ?? null });
+    await sendAutoModLog(
+      guild,
+      buildAuditEmbed({
+        title: `Timeout Expired - Case #${row.case_number}`,
+        description: `Native timeout expired for <@${row.user_id}>.`,
         color: COLORS.gray,
       }),
     );
@@ -88,6 +105,7 @@ async function handleExpiry(caseId: number): Promise<void> {
       note = ` (${(err instanceof Error ? err.message : String(err))})`;
     }
     setCaseStatus(caseId, 'expired');
+    await updateCaseLogMessage(guild, getCaseById(caseId), { clientId: client?.user?.id ?? null });
     await sendAutoModLog(
       guild,
       buildAuditEmbed({

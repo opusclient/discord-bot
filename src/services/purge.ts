@@ -15,7 +15,7 @@ type PurgeChannel = GuildTextBasedChannel & {
 type PurgeOptions = { amount?: number; targetUserId?: string | null; ownerActorId?: string | null };
 type PurgeResult = { deleted: number; requested: number; ranOut: boolean };
 
-import { config } from '../config.js';
+import { getGuildConfig } from '../config.js';
 import { COLORS } from '../constants.js';
 import { baseEmbed } from '../utils/embeds.js';
 import { authorizeOwnerLogRemoval, isProtectedLogChannel } from './logIntegrity.js';
@@ -67,7 +67,10 @@ export async function purgeRecentMessages(guild: Guild, userId: string, { window
   const windowStart = Date.now() - windowMs;
   const me = guild.members.me;
 
-  const main = guild.channels.cache.filter((c) => usableChannel(c, me) && !c.isThread() && !isProtectedLogChannel(c.id));
+  const trapChannelId = getGuildConfig(guild.id).doNotType?.channelId || null;
+  const main = guild.channels.cache.filter(
+    (c) => usableChannel(c, me) && !c.isThread() && !isProtectedLogChannel(c.id, guild.id) && c.id !== trapChannelId,
+  );
 
   // Include active threads (text/forum parents) so nothing is missed.
   const threads: PurgeChannel[] = [];
@@ -119,7 +122,7 @@ const BULK_CHUNK = 100; // Discord API hard cap per bulk-delete call
 export async function purgeMessages(channel: PurgeChannel, {
   amount, targetUserId = null, ownerActorId = null
 }: PurgeOptions = {}): Promise<PurgeResult> {
-  if (isProtectedLogChannel(channel.id) &&
+  if (isProtectedLogChannel(channel.id, channel.guild?.id) &&
       (!ownerActorId || ownerActorId !== channel.guild?.ownerId)) {
     throw new Error('Protected log channels can only be purged by the server owner.');
   }
@@ -150,7 +153,7 @@ export async function purgeMessages(channel: PurgeChannel, {
     }
 
     if (batch.length) {
-      if (isProtectedLogChannel(channel.id)) {
+      if (isProtectedLogChannel(channel.id, channel.guild?.id)) {
         authorizeOwnerLogRemoval(channel.id, batch.map(message => message.id), ownerActorId ?? '');
       }
       const removed = await channel.bulkDelete(batch, true).catch((err: unknown) => {
@@ -199,6 +202,7 @@ export function buildPurgeLogEmbed({ channelId, moderatorId, targetUserId = null
 }
 
 // The do-not-type trap channel keeps its messages as evidence - purge is refused there.
-export function isPurgeBlockedChannel(channelId: string): boolean {
-  return Boolean(config.doNotType?.channelId && channelId === config.doNotType.channelId);
+export function isPurgeBlockedChannel(channelId: string, guildId?: string | null): boolean {
+  const trapId = getGuildConfig(guildId).doNotType?.channelId;
+  return Boolean(trapId && channelId === trapId);
 }

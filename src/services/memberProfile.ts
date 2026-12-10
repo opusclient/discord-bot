@@ -28,7 +28,7 @@ const asTime = (milliseconds: number | null | undefined): string =>
 
 const roleLabel = (role: Role | null | undefined): string => role ? '<@&' + role.id + '>' : 'None';
 
-export function extractMemberPositions(member: GuildMember, policy: RoleBranches = getRoleBranches()) {
+export function extractMemberPositions(member: GuildMember, policy: RoleBranches = getRoleBranches(member.guild?.id)) {
   const roles = member.roles.cache;
   const staffId = policy.staff.find(id => roles.has(id)) ?? null;
   const devId = policy.development.find(id => roles.has(id)) ?? null;
@@ -67,7 +67,7 @@ export function buildMemberProfile({
   page = 0,
   pageSize = INFO_HISTORY_PAGE_SIZE,
 }: MemberProfileOptions): V2Payload {
-  const policy = getRoleBranches();
+  const policy = getRoleBranches(member.guild?.id);
   const position = extractMemberPositions(member, policy);
   const avatar = member.displayAvatarURL?.({ size: 256 }) ??
     member.user.displayAvatarURL?.({ size: 256 }) ?? null;

@@ -21,7 +21,7 @@ import {
   TextInputBuilder,
   TextInputStyle,
 } from 'discord.js';
-import { config, updateFileConfig } from '../config.js';
+import { configuredGuildIds, getGuildConfig, isConfiguredGuildId, updateFileConfig } from '../config.js';
 import { archiveLogMessage } from './logIntegrityStore.js';
 import { COLORS } from '../constants.js';
 import {
@@ -94,7 +94,7 @@ export const APPLICATION_TEMPLATE = [
 
 // The application card: explanation + the template inside a code block, which is the
 // easiest thing to select and copy in the Discord client.
-function buildApplicationEmbed() {
+function buildApplicationEmbed(guildId?: string | null) {
   return baseEmbed(COLORS.info)
     .setTitle('Staff Application')
     .setDescription(
@@ -107,7 +107,7 @@ function buildApplicationEmbed() {
         '```',
       ].join('\n'),
     )
-    .setFooter({ text: `${config.botName ?? 'Opus System'} • incomplete applications may be denied` });
+    .setFooter({ text: `${getGuildConfig(guildId).botName ?? 'Opus System'} • incomplete applications may be denied` });
 }
 
 // Ticket types: each spawns into its own category (auto-created by /install and
@@ -268,7 +268,7 @@ const ticketPanelDivider = () => new SeparatorBuilder()
   .setDivider(true)
   .setSpacing(SeparatorSpacingSize.Small);
 
-export function buildTicketPanelPayload(guildId: string = config.guildId) {
+export function buildTicketPanelPayload(guildId: string = configuredGuildIds()[0] ?? '') {
   const stats = getTicketStats(guildId);
   const overview = baseEmbed(0x8070D9)
     .setTitle('Opus Client Support')
@@ -386,11 +386,12 @@ export function buildTicketPanelActionPayload(action: string, guildId: string, u
   };
 }
 
-export async function refreshTicketPanelMessage(client: Client) {
-  const channelId = config.tickets.panelChannelId;
+export async function refreshTicketPanelMessage(client: Client, targetGuildId?: string | null) {
+  const guildId = targetGuildId ?? configuredGuildIds()[0] ?? '';
+  const channelId = getGuildConfig(guildId).tickets.panelChannelId;
   if (!channelId) return null;
 
-  const guild = client.guilds.cache.get(config.guildId);
+  const guild = client.guilds.cache.get(guildId);
   if (!guild) return null;
 
   const channel = await guild.channels.fetch(channelId).catch(() => null);
@@ -449,16 +450,20 @@ export async function refreshTicketPanelMessage(client: Client) {
 // Staff = the configured ticket staff role, any of the extra staff roles, the mod role,
 // or an administrator. staffRoleId is the legacy single-role field; staffRoleIds is the
 // extensible list that can add more managing roles.
-export const ticketStaffRoleIds = () =>
-  [...new Set([config.tickets.staffRoleId, ...(config.tickets.staffRoleIds ?? [])].filter(Boolean))];
+export const ticketStaffRoleIds = (guildId?: string | null) => {
+  const cfg = getGuildConfig(guildId);
+  return [...new Set([cfg.tickets.staffRoleId, ...(cfg.tickets.staffRoleIds ?? [])].filter(Boolean))];
+};
 
 export function isTicketStaff(member: GuildMember | null | undefined, ticket: TicketRecord | null = null): boolean {
   if (!member) return false;
   if (member.permissions?.has?.(PermissionsBitField.Flags.Administrator)) return true;
-  if (ticketStaffRoleIds().some(id => member.roles?.cache?.has?.(id))) return true;
-  if (config.modRoleId && member.roles?.cache?.has?.(config.modRoleId)) return true;
-  if (ticket && config.tickets.supportRoleId && member.roles?.cache?.has?.(config.tickets.supportRoleId)) {
-    return (config.tickets.supportTypeKeys ?? []).includes(ticket.type);
+  const guildId = member.guild?.id ?? ticket?.guild_id;
+  const cfg = getGuildConfig(guildId);
+  if (ticketStaffRoleIds(guildId).some(id => member.roles?.cache?.has?.(id))) return true;
+  if (cfg.modRoleId && member.roles?.cache?.has?.(cfg.modRoleId)) return true;
+  if (ticket && cfg.tickets.supportRoleId && member.roles?.cache?.has?.(cfg.tickets.supportRoleId)) {
+    return (cfg.tickets.supportTypeKeys ?? []).includes(ticket.type);
   }
   return false;
 }
@@ -467,9 +472,10 @@ export function isTicketStaff(member: GuildMember | null | undefined, ticket: Ti
 // role (deduped, only when the role exists and is not integration-managed). /install
 // grants these to all open ticket channels as well.
 export function ticketAccessRoleIds(guild: Guild, typeKey: string | null = null): string[] {
-  const allowedSupport = typeKey && (config.tickets.supportTypeKeys ?? []).includes(typeKey)
-    ? [config.tickets.supportRoleId] : [];
-  return [...new Set([...ticketStaffRoleIds(), config.modRoleId, ...allowedSupport].filter(Boolean))].filter((id) => {
+  const cfg = getGuildConfig(guild?.id);
+  const allowedSupport = typeKey && (cfg.tickets.supportTypeKeys ?? []).includes(typeKey)
+    ? [cfg.tickets.supportRoleId] : [];
+  return [...new Set([...ticketStaffRoleIds(guild?.id), cfg.modRoleId, ...allowedSupport].filter(Boolean))].filter((id) => {
     const role = guild?.roles?.cache?.get(id);
     return Boolean(role && !role.managed);
   });
@@ -507,8 +513,9 @@ export function formatTicketChannelName(number: number, username: string): strin
 // Finds or creates the per-type ticket category (config.tickets.<idKey> takes
 // priority; the found/created category id is persisted back, like the roles/verify channel).
 export async function ensureTicketCategory(guild: Guild, type: TicketTypeInfo, { reason = 'Ticket category setup' }: { reason?: string } = {}) {
-  if (config.serverManagedByOpusManager) {
-    const configuredId = config.tickets?.typeCategoryIds?.[type.key];
+  const cfg = getGuildConfig(guild.id);
+  if (cfg.serverManagedByOpusManager) {
+    const configuredId = cfg.tickets?.typeCategoryIds?.[type.key];
     if (!configuredId) {
       throw new Error('Ticket category not configured for ' + type.key + '. Configure the category via Opus Manager.');
     }
@@ -518,9 +525,9 @@ export async function ensureTicketCategory(guild: Guild, type: TicketTypeInfo, {
     }
     return configuredCategory;
   }
-  const name = String(config.tickets?.[type.categoryNameKey] || type.defaultCategoryName);
-  let category = config.tickets?.[type.categoryIdKey]
-    ? await guild.channels.fetch(config.tickets[type.categoryIdKey]).catch(() => null)
+  const name = String(cfg.tickets?.[type.categoryNameKey] || type.defaultCategoryName);
+  let category = cfg.tickets?.[type.categoryIdKey]
+    ? await guild.channels.fetch(cfg.tickets[type.categoryIdKey]).catch(() => null)
     : null;
   if (!category) {
     const pool = (await guild.channels.fetch().catch(() => null)) ?? guild.channels.cache;
@@ -531,8 +538,8 @@ export async function ensureTicketCategory(guild: Guild, type: TicketTypeInfo, {
     category = await guild.channels.create({ name, type: ChannelType.GuildCategory, reason });
     console.log(`[tickets] Created the "${category.name}" category (${category.id}).`);
   }
-  if (config.tickets?.[type.categoryIdKey] !== category.id) {
-    updateFileConfig({ tickets: { [type.categoryIdKey]: category.id } });
+  if (cfg.tickets?.[type.categoryIdKey] !== category.id) {
+    updateFileConfig({ tickets: { [type.categoryIdKey]: category.id } }, guild.id);
     console.log(`[tickets] Saved tickets.${type.categoryIdKey}=${category.id} to config.json.`);
   }
   return category;
@@ -544,9 +551,10 @@ export async function ensureTicketCategory(guild: Guild, type: TicketTypeInfo, {
 // live here (still read-only). No new tickets are archived - closes delete their
 // channel. Found or created on demand (and by /install), persisted back to config.json.
 export async function ensureArchiveCategory(guild: Guild, { reason = 'Ticket archive category setup' }: { reason?: string } = {}) {
-  const name = String(config.tickets?.archiveCategoryName || 'Ticket Archive');
-  let category = config.tickets?.archiveCategoryId
-    ? await guild.channels.fetch(config.tickets.archiveCategoryId).catch(() => null)
+  const cfg = getGuildConfig(guild.id);
+  const name = String(cfg.tickets?.archiveCategoryName || 'Ticket Archive');
+  let category = cfg.tickets?.archiveCategoryId
+    ? await guild.channels.fetch(cfg.tickets.archiveCategoryId).catch(() => null)
     : null;
   if (!category) {
     const pool = (await guild.channels.fetch().catch(() => null)) ?? guild.channels.cache;
@@ -564,8 +572,8 @@ export async function ensureArchiveCategory(guild: Guild, { reason = 'Ticket arc
     });
     console.log(`[tickets] Created the "${category.name}" category (${category.id}).`);
   }
-  if (config.tickets?.archiveCategoryId !== category.id) {
-    updateFileConfig({ tickets: { archiveCategoryId: category.id } });
+  if (cfg.tickets?.archiveCategoryId !== category.id) {
+    updateFileConfig({ tickets: { archiveCategoryId: category.id } }, guild.id);
     console.log(`[tickets] Saved tickets.archiveCategoryId=${category.id} to config.json.`);
   }
   return category;
@@ -708,7 +716,7 @@ ${rows || '<div class="msg"><em class="muted">No messages.</em></div>'}
 // Posts the closure summary (opener, closer, note, channel link) plus the transcript
 // attachment to tickets.logChannelId. Returns the sent message or null.
 async function sendTicketLog(guild: Guild, { channel, ticket, member, note, transcript }: TicketLogOptions) {
-  const logChannelId = config.tickets?.logChannelId;
+  const logChannelId = getGuildConfig(guild.id).tickets?.logChannelId;
   if (!logChannelId) return null;
 
   const logChannel = await guild.channels.fetch(logChannelId).catch(() => null);
@@ -751,8 +759,8 @@ async function sendTicketLog(guild: Guild, { channel, ticket, member, note, tran
 }
 
 export async function logTicketActivity(guild: Guild, ticket: TicketRecord | null, action: string, actorId: string, details: string | null = null) {
-  const channelId = config.tickets?.logChannelId;
-  if (!channelId || !guild || guild.id !== config.guildId) return null;
+  const channelId = getGuildConfig(guild?.id).tickets?.logChannelId;
+  if (!channelId || !guild || !isConfiguredGuildId(guild.id)) return null;
   const channel = guild.channels?.cache?.get?.(channelId) ??
     await guild.channels?.fetch?.(channelId).catch(() => null);
   if (!channel?.isTextBased?.() || !channel?.send) return null;
@@ -1001,11 +1009,12 @@ export async function removeFromTicket(guild: Guild, ticket: TicketRecord, targe
 
   try {
     if (isRole) {
+      const cfg = getGuildConfig(guild.id);
       const preserved = ticketAccessRoleIds(guild, ticket.type).filter(id =>
         id !== target.id && (
-          config.roleBranches?.staff?.includes(id) ||
-          id === config.tickets.staffRoleId ||
-          id === config.modRoleId
+          cfg.roleBranches?.staff?.includes(id) ||
+          id === cfg.tickets.staffRoleId ||
+          id === cfg.modRoleId
         )
       );
       for (const id of preserved) {
@@ -1061,7 +1070,7 @@ export async function closeTicket(guild: Guild, ticket: TicketRecord, member: Gu
   try {
     const channel = await guild.channels.fetch(ticket.channel_id).catch(() => null);
     if (!isTicketTranscriptChannel(channel)) return { error: 'The ticket channel no longer exists.' };
-    if (!config.tickets?.logChannelId) {
+    if (!getGuildConfig(guild.id).tickets?.logChannelId) {
       return { error: 'Ticket logs are not configured. The ticket has been kept open.' };
     }
 
@@ -1110,7 +1119,7 @@ export async function closeTicket(guild: Guild, ticket: TicketRecord, member: Gu
 // Permanently adds a role to config.tickets.staffRoleIds and (re-)grants every ticket
 // staff role access to all open ticket channels. Returns { stats } or { error }.
 export async function addTicketStaffRole(guild: Guild, role: Role, reason: string = 'Add ticket staff role') {
-  if (ticketStaffRoleIds().includes(role.id)) {
+  if (ticketStaffRoleIds(guild.id).includes(role.id)) {
     return {
       error: `The **${role.name}** role already manages tickets (it is configured as ticket staff or the mod role).`,
     };
@@ -1119,8 +1128,9 @@ export async function addTicketStaffRole(guild: Guild, role: Role, reason: strin
     return { error: `The **${role.name}** role is managed by an integration and cannot be used as ticket staff.` };
   }
 
-  const current = Array.isArray(config.tickets.staffRoleIds) ? config.tickets.staffRoleIds : [];
-  updateFileConfig({ tickets: { staffRoleIds: [...current, role.id] } });
+  const cfg = getGuildConfig(guild.id);
+  const current = Array.isArray(cfg.tickets.staffRoleIds) ? cfg.tickets.staffRoleIds : [];
+  updateFileConfig({ tickets: { staffRoleIds: [...current, role.id] } }, guild.id);
 
   const stats = await applyTicketStaffOverwrites(guild, reason);
   return { stats };
@@ -1131,17 +1141,18 @@ export async function addTicketStaffRole(guild: Guild, role: Role, reason: strin
 // staffRoleId or the mod role; those are kept and only the config entry is removed).
 // Returns { revoked, ok, failed } or { error }.
 export async function removeTicketStaffRole(guild: Guild, role: Role, reason: string = 'Remove ticket staff role') {
-  const current = Array.isArray(config.tickets.staffRoleIds) ? config.tickets.staffRoleIds : [];
+  const cfg = getGuildConfig(guild.id);
+  const current = Array.isArray(cfg.tickets.staffRoleIds) ? cfg.tickets.staffRoleIds : [];
   if (!current.includes(role.id)) {
     return {
       error: `The **${role.name}** role is not in the extensible ticket staff list (tickets.staffRoleIds in config.json).`,
     };
   }
-  updateFileConfig({ tickets: { staffRoleIds: current.filter((id) => id !== role.id) } });
+  updateFileConfig({ tickets: { staffRoleIds: current.filter((id) => id !== role.id) } }, guild.id);
 
   // The role keeps managing tickets when it is still the legacy staff role or the mod
   // role - in that case its overwrites stay untouched.
-  const stillAccess = ticketStaffRoleIds().includes(role.id);
+  const stillAccess = ticketStaffRoleIds(guild.id).includes(role.id);
 
   let ok = 0;
   let failed = 0;
@@ -1167,7 +1178,8 @@ export async function removeTicketStaffRole(guild: Guild, role: Role, reason: st
 // tickets always get the overwrites at creation time). Skips closed/archived channels -
 // they stay sealed read-only - and deleted ones.
 export async function applyTicketStaffOverwrites(guild: Guild, reason: string = 'Grant ticket staff access') {
-  if (!ticketAccessRoleIds(guild).length && !config.tickets.supportRoleId) return { ok: 0, failed: 0, roles: 0 };
+  const supportRoleId = getGuildConfig(guild.id).tickets.supportRoleId;
+  if (!ticketAccessRoleIds(guild).length && !supportRoleId) return { ok: 0, failed: 0, roles: 0 };
 
   let ok = 0;
   let failed = 0;
@@ -1184,5 +1196,5 @@ export async function applyTicketStaffOverwrites(guild: Guild, reason: string = 
       failed += 1;
     }
   }
-  return { ok, failed, roles: ticketAccessRoleIds(guild).length + Number(Boolean(config.tickets.supportRoleId)) };
+  return { ok, failed, roles: ticketAccessRoleIds(guild).length + Number(Boolean(supportRoleId)) };
 }
