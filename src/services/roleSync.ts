@@ -12,6 +12,7 @@ import { resolveWaitingRoomNoticeIfReady } from './onboarding.js';
 import { isMemberUnderAuthorityReview, withAuthorizedRoleMutation } from './roleIntegrity.js';
 import { isManagerPlus } from './teamManagement.js';
 import { announceTeamUpdate, extractPersonnelRoleIds } from './teamUpdates.js';
+import type { TeamUpdateMode } from './teamUpdates.js';
 
 export type RoleSyncPlan = {
   desiredSyncedIds: string[];
@@ -418,6 +419,8 @@ async function applyRoleDeltaToTarget({
   reason = 'Cross-guild UID role sync',
   dryRun = false,
   logChange = true,
+  announceTeamUpdates = false,
+  teamUpdateMode = 'sync',
   pair,
   targetCanonicalJson,
 }: {
@@ -429,6 +432,8 @@ async function applyRoleDeltaToTarget({
   reason?: string;
   dryRun?: boolean;
   logChange?: boolean;
+  announceTeamUpdates?: boolean;
+  teamUpdateMode?: TeamUpdateMode;
   pair?: BidirectionalPair;
   targetCanonicalJson?: string;
 }): Promise<RoleSyncMemberResult> {
@@ -543,22 +548,22 @@ async function applyRoleDeltaToTarget({
 
     await resolveWaitingRoomNoticeIfReady(targetMember).catch(() => null);
 
-    const beforePersonnel = extractPersonnelRoleIds(targetGuild.id, currentRoleIds);
-    const afterPersonnel = extractPersonnelRoleIds(targetGuild.id, nextAll);
-    const addedPersonnel = afterPersonnel.filter((id) => !beforePersonnel.includes(id));
-    const removedPersonnel = beforePersonnel.filter((id) => !afterPersonnel.includes(id));
-    await announceTeamUpdate({
-      guild: targetGuild,
-      userId,
-      avatarUrl: typeof targetMember.user?.displayAvatarURL === 'function' ? targetMember.user.displayAvatarURL({ size: 256 }) : null,
-      beforeIds: beforePersonnel,
-      addedIds: addedPersonnel,
-      removedIds: removedPersonnel,
-      currentIds: afterPersonnel,
-      mode: 'sync',
-      actorId,
-      sourceLabel: `UID Sync from ${sourceGuild.name}`,
-    }).catch(() => null);
+    if (announceTeamUpdates) {
+      const beforePersonnel = extractPersonnelRoleIds(targetGuild.id, currentRoleIds);
+      const afterPersonnel = extractPersonnelRoleIds(targetGuild.id, nextAll);
+      const addedPersonnel = afterPersonnel.filter((id) => !beforePersonnel.includes(id));
+      const removedPersonnel = beforePersonnel.filter((id) => !afterPersonnel.includes(id));
+      await announceTeamUpdate({
+        guild: targetGuild,
+        userId,
+        avatarUrl: typeof targetMember.user?.displayAvatarURL === 'function' ? targetMember.user.displayAvatarURL({ size: 256 }) : null,
+        beforeIds: beforePersonnel,
+        addedIds: addedPersonnel,
+        removedIds: removedPersonnel,
+        currentIds: afterPersonnel,
+        mode: teamUpdateMode,
+      }).catch(() => null);
+    }
   }
 
   return {
@@ -581,6 +586,8 @@ export async function syncMemberRolesFromSource({
   reason = 'Cross-guild UID role sync',
   dryRun = false,
   logChange = true,
+  announceTeamUpdates = false,
+  teamUpdateMode = 'sync',
 }: {
   sourceGuild: Guild;
   targetGuild: Guild;
@@ -591,6 +598,8 @@ export async function syncMemberRolesFromSource({
   reason?: string;
   dryRun?: boolean;
   logChange?: boolean;
+  announceTeamUpdates?: boolean;
+  teamUpdateMode?: TeamUpdateMode;
 }): Promise<RoleSyncMemberResult> {
   const baseResult: RoleSyncMemberResult = {
     userId,
@@ -681,6 +690,8 @@ export async function syncMemberRolesFromSource({
       reason,
       dryRun,
       logChange,
+      announceTeamUpdates,
+      teamUpdateMode,
       pair,
       targetCanonicalJson: pair ? canonicalJson(sourceKeys) : undefined,
     });
@@ -952,6 +963,8 @@ export async function syncMemberFromSourceGuild(
     previousMember?: GuildMember | null;
     actorId?: string | null;
     reason?: string;
+    announceTeamUpdates?: boolean;
+    teamUpdateMode?: TeamUpdateMode;
   },
 ): Promise<RoleSyncMemberResult[]> {
   const outcomes: RoleSyncMemberResult[] = [];
@@ -991,6 +1004,8 @@ export async function syncMemberFromSourceGuild(
       sourceMember: options.sourceMember,
       actorId: options.actorId,
       reason: options.reason,
+      announceTeamUpdates: options.announceTeamUpdates,
+      teamUpdateMode: options.teamUpdateMode,
     });
     outcomes.push(res);
   }
@@ -1006,6 +1021,8 @@ export async function syncMemberFromSourceGuild(
       sourceMember: options.sourceMember,
       actorId: options.actorId,
       reason: options.reason,
+      announceTeamUpdates: options.announceTeamUpdates,
+      teamUpdateMode: options.teamUpdateMode,
     });
     outcomes.push(res);
   }

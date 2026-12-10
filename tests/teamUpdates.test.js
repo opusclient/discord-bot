@@ -11,6 +11,7 @@ copyFileSync(process.env.CONFIG_PATH || path.resolve('tests/fixtures/config.test
 process.env.CONFIG_PATH = cfgPath;
 process.env.DB_PATH = path.join(dir, 'teamupdates.sqlite');
 
+const { execute: executeGuildMemberUpdate } = await import('../src/events/guildMemberUpdate.js');
 const { config, updateFileConfig } = await import('../src/config.js');
 const {
   announceTeamUpdate,
@@ -79,7 +80,7 @@ function makeMember(guild, rolesCache, id, roleIds) {
   };
 }
 
-test('team updates build clean English Components V2 notices with zero pings', () => {
+test('team updates build minimal Components V2 notices without leaking reason, actor, source, or extra roles', () => {
   const { guild } = buildMockGuild();
   const userId = '111111111111111111';
   const payload = buildTeamUpdatePayload({
@@ -87,30 +88,67 @@ test('team updates build clean English Components V2 notices with zero pings', (
     userId,
     addedIds: [config.roleBranches.developer],
     removedIds: [],
-    currentIds: [config.roleBranches.developer],
+    currentIds: [config.roleBranches.developer, config.roleBranches.staff[3]],
     mode: 'promote',
     actorId: '222222222222222222',
-    reason: 'Promoted to active client dev',
+    sourceLabel: 'Internal Source Detail',
+    reason: 'Secret internal promotion note',
   });
 
   assert.equal(payload.flags, MessageFlags.IsComponentsV2);
   assert.deepEqual(payload.allowedMentions, { parse: [], users: [], roles: [] });
-  const text = JSON.stringify(payload.components);
-  assert.match(text, /Team Promotion/);
-  assert.match(text, /Promoted to active client dev/);
+  const text = JSON.stringify(payload.components.map(c => c.toJSON()));
+  assert.match(text, /TEAM UPDATES/);
+  assert.match(text, /PROMOTION/);
+  assert.match(text, /was promoted to \*\*Developer\*\*/);
+  assert.doesNotMatch(text, /Secret internal promotion note/);
+  assert.doesNotMatch(text, /222222222222222222/);
+  assert.doesNotMatch(text, /Authorized by|Reason|Current Team Roles|Moderator|Internal Source Detail/);
   assert.doesNotMatch(text, /[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđĐ]/i);
+
+  const demoteText = JSON.stringify(buildTeamUpdatePayload({
+    guild,
+    userId,
+    addedIds: [],
+    removedIds: [config.roleBranches.staff[3]],
+    currentIds: [],
+    mode: 'demote',
+    actorId: '222222222222222222',
+    reason: 'Private reason must not leak',
+  }).components.map(c => c.toJSON()));
+  assert.match(demoteText, /DEMOTION/);
+  assert.match(demoteText, /was demoted from \*\*Moderator\*\*/);
+  assert.doesNotMatch(demoteText, /Private reason|222222222222222222/);
+
+  const addText = JSON.stringify(buildTeamUpdatePayload({
+    guild,
+    userId,
+    addedIds: [config.roleBranches.specialties[0]],
+    removedIds: [],
+    currentIds: [config.roleBranches.specialties[0]],
+    mode: 'add',
+  }).components.map(c => c.toJSON()));
+  assert.match(addText, /ROLE ADDED/);
+  assert.match(addText, /was given \*\*Backend Developer\*\*/);
 });
 
-test('extractPersonnelRoleIds ignores non-team roles and deduplicates slash vs gateway events', async () => {
+test('extractPersonnelRoleIds excludes internal access/management roles and manual member role edits stay out of team updates', async () => {
   const { guild, sent, rolesCache } = buildMockGuild();
   const userId = '333333333333333333';
 
   assert.deepEqual(
-    extractPersonnelRoleIds(config.guildId, [config.verifiedRoleId, config.muteRoleId, config.staffPingRoleId]),
+    extractPersonnelRoleIds(config.guildId, [
+      config.verifiedRoleId,
+      config.muteRoleId,
+      config.staffPingRoleId,
+      config.developmentAccessRoleId,
+      config.staffManagementRoleId,
+      config.developmentManagementRoleId,
+    ]),
     [],
   );
 
-  // Direct slash announcement logs once with actor & reason, then suppresses immediate Discord event echo.
+  // Explicit command announcement posts once, and gateway echo or manual edit does not post.
   const okFirst = await announceTeamUpdate({
     guild,
     userId,
@@ -131,23 +169,19 @@ test('extractPersonnelRoleIds ignores non-team roles and deduplicates slash vs g
   assert.equal(deduped, false);
   assert.equal(sent.length, 1);
 
-  // Manual Discord UI specialty addition without prior slash announcement posts cleanly with audit attribution.
+  // Manual Discord UI role add/remove via GuildMemberUpdate must NOT post to #team-updates.
   const userB = '444444444444444444';
-  guild.fetchAuditLogs = async () => ({
-    entries: new Collection([
-      ['e1', { targetId: userB, executorId: '888888888888888888', createdTimestamp: Date.now() }],
-    ]),
-  });
+  guild.members = {
+    fetch: async () => currB,
+  };
   const prevB = makeMember(guild, rolesCache, userB, [config.roleBranches.developer]);
   const currB = makeMember(guild, rolesCache, userB, [config.roleBranches.developer, config.roleBranches.specialties[0]]);
-  const manualOk = await announceTeamUpdateFromMemberDiff(prevB, currB);
-  assert.equal(manualOk, true);
-  assert.equal(sent.length, 2);
-  assert.match(JSON.stringify(sent[1]), /888888888888888888/);
-  assert.deepEqual(sent[1].allowedMentions, { parse: [], users: [], roles: [] });
+  currB.client = guild.client;
+  await executeGuildMemberUpdate(prevB, currB);
+  assert.equal(sent.length, 1);
 });
 
-test('team departure posts only when departing member holds personnel roles', async () => {
+test('team departure posts concisely when departing member holds personnel roles', async () => {
   const { guild, sent, rolesCache } = buildMockGuild();
 
   const regularLeaver = makeMember(guild, rolesCache, '555555555555555555', [config.verifiedRoleId]);
@@ -157,7 +191,8 @@ test('team departure posts only when departing member holds personnel roles', as
   const staffLeaver = makeMember(guild, rolesCache, '666666666666666666', [config.verifiedRoleId, config.roleBranches.staff[3]]);
   assert.equal(await announceTeamDeparture(staffLeaver), true);
   assert.equal(sent.length, 1);
-  assert.match(JSON.stringify(sent[0]), /Member Departed Team/);
+  assert.match(JSON.stringify(sent[0].components.map(c => c.toJSON())), /DEPARTURE/);
+  assert.match(JSON.stringify(sent[0].components.map(c => c.toJSON())), /left the server/);
   assert.deepEqual(sent[0].allowedMentions, { parse: [], users: [], roles: [] });
 });
 

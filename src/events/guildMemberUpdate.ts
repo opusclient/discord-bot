@@ -6,7 +6,6 @@ import { reconcileRoleBranches } from '../services/roleBranchService.js';
 import { syncMemberEmailOnRoleUpdate } from '../services/emailService.js';
 import { syncMemberFromSourceGuild, syncTargetMemberOnJoin } from '../services/roleSync.js';
 import { notifyWaitingRoomMember, resolveWaitingRoomNoticeIfReady } from '../services/onboarding.js';
-import { announceTeamUpdateFromMemberDiff } from '../services/teamUpdates.js';
 
 export const name = Events.GuildMemberUpdate;
 
@@ -45,14 +44,12 @@ export async function execute(previous: ClientEvents['guildMemberUpdate'][0], me
         sourceMember: effectiveMember,
         previousMember: previous as GuildMember,
         reason: 'Source guild member role update',
+        announceTeamUpdates: false,
       }).catch(error =>
         console.error('[role-sync] Member update sync failed:', effectiveMember.id, (error instanceof Error ? error.message : String(error)))
       );
       await resolveWaitingRoomNoticeIfReady(effectiveMember).catch(error =>
         console.error('[onboarding] Resolve waiting notice failed:', effectiveMember.id, error instanceof Error ? error.message : String(error)),
-      );
-      await announceTeamUpdateFromMemberDiff(previous as GuildMember, effectiveMember).catch(error =>
-        console.error('[team-updates] Member update announcement failed:', effectiveMember.id, error instanceof Error ? error.message : String(error)),
       );
     }
   }

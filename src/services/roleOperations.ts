@@ -197,14 +197,11 @@ export async function executeRoleOperation(interaction: ChatInputCommandInteract
       await announceTeamUpdate({
         guild: interaction.guild,
         userId: id,
-        avatarUrl: typeof member.user?.displayAvatarURL === 'function' ? member.user.displayAvatarURL({ size: 256 }) : null,
         beforeIds: beforePersonnelIds,
         addedIds: addedPersonnel,
         removedIds: removedPersonnel,
         currentIds: afterPersonnelIds,
         mode,
-        actorId: interaction.user.id,
-        reason,
       }).catch((err) =>
         console.warn('[team-updates] Role operation announcement failed:', id, err instanceof Error ? err.message : String(err)),
       );
@@ -214,6 +211,8 @@ export async function executeRoleOperation(interaction: ChatInputCommandInteract
         sourceMember: updatedSourceMember,
         actorId: interaction.user.id,
         reason: `Cross-guild sync after /${mode}`,
+        announceTeamUpdates: true,
+        teamUpdateMode: mode,
       }).catch((err) =>
         console.warn('[role-sync] Post-operation sync failed:', id, err instanceof Error ? err.message : String(err)),
       );

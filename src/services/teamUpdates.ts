@@ -1,8 +1,7 @@
-import { AuditLogEvent, escapeMarkdown } from 'discord.js';
+import { AuditLogEvent, ContainerBuilder, MessageFlags, TextDisplayBuilder, escapeMarkdown } from 'discord.js';
 import type { Guild, GuildMember, GuildTextBasedChannel } from 'discord.js';
 import { getGuildConfig, isConfiguredGuildId } from '../config.js';
 import { COLORS } from '../constants.js';
-import { buildV2Payload, quoteLine, truncate } from '../utils/embeds.js';
 
 export type TeamUpdateMode = 'promote' | 'demote' | 'add' | 'remove' | 'sync' | 'update' | 'leave';
 
@@ -58,6 +57,9 @@ export function collectPersonnelRoleIds(guildId: string): Set<string> {
       cfg.botRoleId,
       cfg.botsRoleId,
       cfg.botPermsRoleId,
+      cfg.staffManagementRoleId,
+      cfg.developmentManagementRoleId,
+      cfg.developmentAccessRoleId,
     ].filter((id): id is string => Boolean(id && /^\d{17,20}$/.test(id))),
   );
 
@@ -69,9 +71,6 @@ export function collectPersonnelRoleIds(guildId: string): Set<string> {
   for (const id of cfg.roleBranches?.staff ?? []) add(id);
   for (const id of cfg.roleBranches?.development ?? []) add(id);
   for (const id of cfg.roleBranches?.specialties ?? []) add(id);
-  add(cfg.staffManagementRoleId);
-  add(cfg.developmentManagementRoleId);
-  add(cfg.developmentAccessRoleId);
   for (const id of cfg.teamRoleIds ?? []) add(id);
   for (const targetId of Object.values(cfg.roleSync?.roleMap ?? {})) add(targetId);
 
@@ -83,130 +82,77 @@ export function extractPersonnelRoleIds(guildId: string, roleIds: Iterable<strin
   return [...new Set([...roleIds].filter((id) => tracked.has(id)))].sort();
 }
 
-function formatRoleTag(guild: Guild, id: string, fallbackNames?: Map<string, string>): string {
-  const role = guild.roles?.cache?.get(id);
-  const name = role?.name ?? fallbackNames?.get(id);
-  return name ? `<@&${id}> (${escapeMarkdown(name)})` : `<@&${id}>`;
-}
-
 function resolveRoleName(guild: Guild, id: string, fallbackNames?: Map<string, string>): string {
   return guild.roles?.cache?.get(id)?.name ?? fallbackNames?.get(id) ?? id;
 }
 
-function describeTransitionTitle(input: TeamUpdatePayloadInput, previousCount: number): {
-  title: string;
+function summarizeUpdate(input: TeamUpdatePayloadInput): {
+  tag: string;
   color: number;
-  actionLabel: string;
-  subtitle: string;
+  line: string;
 } {
-  const { guild, userId, addedIds, removedIds, currentIds, mode = 'update', roleNames } = input;
+  const { guild, userId, addedIds, removedIds, mode = 'update', roleNames } = input;
   const addedSummary = addedIds.map((id) => `**${escapeMarkdown(resolveRoleName(guild, id, roleNames))}**`).join(', ');
   const removedSummary = removedIds.map((id) => `**${escapeMarkdown(resolveRoleName(guild, id, roleNames))}**`).join(', ');
 
   if (mode === 'leave') {
     return {
-      title: 'Member Departed Team',
+      tag: 'TEAM UPDATES  ·  DEPARTURE',
       color: COLORS.warn,
-      actionLabel: 'Member Departed Server',
-      subtitle: `<@${userId}> left **${escapeMarkdown(guild.name)}** and stepped down from the team.`,
+      line: `<@${userId}> left the server.`,
     };
   }
   if (mode === 'promote') {
     return {
-      title: 'Team Promotion',
+      tag: 'TEAM UPDATES  ·  PROMOTION',
       color: COLORS.success,
-      actionLabel: 'Promotion',
-      subtitle: addedIds.length
+      line: addedIds.length
         ? `<@${userId}> was promoted to ${addedSummary}.`
-        : `<@${userId}> received a team promotion.`,
+        : `<@${userId}> was promoted.`,
     };
   }
   if (mode === 'demote') {
     return {
-      title: currentIds.length === 0 ? 'Stepped Down From Team' : 'Team Demotion',
+      tag: 'TEAM UPDATES  ·  DEMOTION',
       color: COLORS.warn,
-      actionLabel: 'Demotion',
-      subtitle: addedIds.length
-        ? `<@${userId}> moved to ${addedSummary}.`
-        : `<@${userId}> had ${removedSummary} removed.`,
+      line: addedIds.length
+        ? `<@${userId}> was demoted to ${addedSummary}.`
+        : removedIds.length
+          ? `<@${userId}> was demoted from ${removedSummary}.`
+          : `<@${userId}> stepped down from the team.`,
     };
   }
-  if (previousCount === 0 && currentIds.length > 0) {
+  if (mode === 'add' || (addedIds.length && !removedIds.length)) {
     return {
-      title: 'Joined Opus Team',
+      tag: 'TEAM UPDATES  ·  ROLE ADDED',
       color: COLORS.success,
-      actionLabel: mode === 'sync' ? 'Team Appointment (UID Sync)' : 'Team Appointment',
-      subtitle: `<@${userId}> joined the team as ${addedSummary}.`,
+      line: `<@${userId}> was given ${addedSummary}.`,
     };
   }
-  if (previousCount > 0 && currentIds.length === 0) {
+  if (mode === 'remove' || (removedIds.length && !addedIds.length)) {
     return {
-      title: 'Left Opus Team',
+      tag: 'TEAM UPDATES  ·  ROLE REMOVED',
       color: COLORS.warn,
-      actionLabel: mode === 'sync' ? 'Team Removal (UID Sync)' : 'Team Removal',
-      subtitle: `<@${userId}> is no longer holding active team roles (${removedSummary} removed).`,
-    };
-  }
-  if (addedIds.length && !removedIds.length) {
-    return {
-      title: 'Team Role Added',
-      color: COLORS.success,
-      actionLabel: mode === 'sync' ? 'Role Synced (Added)' : 'Role Added',
-      subtitle: `<@${userId}> received ${addedSummary}.`,
-    };
-  }
-  if (removedIds.length && !addedIds.length) {
-    return {
-      title: 'Team Role Removed',
-      color: COLORS.warn,
-      actionLabel: mode === 'sync' ? 'Role Synced (Removed)' : 'Role Removed',
-      subtitle: `<@${userId}> had ${removedSummary} removed.`,
+      line: `${removedSummary} was removed from <@${userId}>.`,
     };
   }
   return {
-    title: 'Team Roles Updated',
+    tag: 'TEAM UPDATES  ·  ROLE UPDATE',
     color: COLORS.info,
-    actionLabel: mode === 'sync' ? 'Team Sync Update' : 'Role Update',
-    subtitle: `<@${userId}>'s team roles were updated.`,
+    line: `<@${userId}>: +${addedSummary || 'none'} / -${removedSummary || 'none'}.`,
   };
 }
 
+// Intentionally omits reason, actor, source, and other held roles to prevent internal leaks.
 export function buildTeamUpdatePayload(input: TeamUpdatePayloadInput) {
-  const { guild, userId, avatarUrl = null, addedIds, removedIds, currentIds, actorId = null, sourceLabel = null, reason = null, roleNames } = input;
-  const previousCount = currentIds.length - addedIds.length + removedIds.length;
-  const meta = describeTransitionTitle(input, Math.max(0, previousCount));
-
-  const primaryLines = [
-    quoteLine('Member', `<@${userId}>`),
-    quoteLine('Action', meta.actionLabel),
-    ...(addedIds.length ? [quoteLine('Added', addedIds.map((id) => formatRoleTag(guild, id, roleNames)).join(', '))] : []),
-    ...(removedIds.length ? [quoteLine('Removed', removedIds.map((id) => formatRoleTag(guild, id, roleNames)).join(', '))] : []),
-    quoteLine(
-      'Current Team Roles',
-      currentIds.length ? currentIds.map((id) => formatRoleTag(guild, id, roleNames)).join(', ') : 'None',
-    ),
-  ];
-
-  const metaLines: string[] = [];
-  if (actorId) metaLines.push(quoteLine('Authorized by', `<@${actorId}>`));
-  else if (sourceLabel) metaLines.push(quoteLine('Source', escapeMarkdown(sourceLabel)));
-  if (reason?.trim()) metaLines.push(quoteLine('Reason', truncate(escapeMarkdown(reason.trim()), 250)));
-
-  const blocks = metaLines.length ? [primaryLines.join('\n'), metaLines.join('\n')] : [primaryLines.join('\n')];
-
-  const payload = buildV2Payload({
-    color: meta.color,
-    eyebrow: 'OPUS SYSTEM  ·  TEAM UPDATES',
-    title: meta.title,
-    subtitle: meta.subtitle,
-    thumbnailUrl: avatarUrl,
-    blocks,
-    divideBlocks: metaLines.length > 0,
-    footer: `${guild.name}  ·  Personnel Update Log (no notifications)`,
-  });
+  const summary = summarizeUpdate(input);
+  const container = new ContainerBuilder()
+    .setAccentColor(summary.color)
+    .addTextDisplayComponents(new TextDisplayBuilder().setContent(`-# ${summary.tag}\n${summary.line}`));
 
   return {
-    ...payload,
+    flags: MessageFlags.IsComponentsV2,
+    components: [container],
     allowedMentions: { parse: [] as never[], users: [] as string[], roles: [] as string[] },
   };
 }
