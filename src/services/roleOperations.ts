@@ -3,10 +3,6 @@ import type { ChatInputCommandInteraction, GuildMember, Role } from 'discord.js'
 import type { RoleOperation } from './roleBranchPolicy.js';
 import type { RoleOperationRecord } from './roleEmbeds.js';
 
-type ParsedTargets =
-  | { error: string; ids?: never }
-  | { ids: string[]; error?: never };
-
 import { MessageFlags, PermissionsBitField } from 'discord.js';
 import { getGuildConfig } from '../config.js';
 import { errorPayload, truncate, withVisibility } from '../utils/embeds.js';
@@ -24,22 +20,6 @@ import { recordTeamRoleChange } from './teamRoleHistory.js';
 import { syncMemberFromSourceGuild } from './roleSync.js';
 import { announceTeamUpdate, extractPersonnelRoleIds } from './teamUpdates.js';
 import { ensureBotPermissions, ensureModerator, roleAssignabilityError } from '../utils/permissions.js';
-
-export const MAX_ROLE_TARGETS = 50;
-
-export function parseUserList(input: unknown): ParsedTargets {
-  const entries = String(input ?? '').split(/[,\n;]+/).map(s => s.trim()).filter(Boolean);
-  if (!entries.length) return { error: 'Enter at least one user ID or mention.' };
-  if (entries.length > MAX_ROLE_TARGETS) return { error: 'You can target at most ' + MAX_ROLE_TARGETS + ' users at once.' };
-  const ids: string[] = [];
-  for (const entry of entries) {
-    const id = entry.match(/^<@!?(\d{17,20})>$/)?.[1] ??
-      (/^\d{17,20}$/.test(entry) ? entry : null);
-    if (!id) return { error: 'Invalid user ID or mention: ' + truncate(entry, 45) + '. Separate users with commas.' };
-    if (!ids.includes(id)) ids.push(id);
-  }
-  return { ids };
-}
 
 export function targetRoleError(interaction: ChatInputCommandInteraction<'cached'>, member: GuildMember, { mode = null, toRole = null }: { mode?: RoleOperation | null; toRole?: Role | null } = {}): string | null {
   const me = interaction.guild.members.me;
@@ -91,9 +71,8 @@ export function manageableRoleError(interaction: ChatInputCommandInteraction<'ca
 export async function executeRoleOperation(interaction: ChatInputCommandInteraction<'cached'>, mode: RoleOperation) {
   await interaction.deferReply({ flags: visibilityFlags(interaction) });
   if (!(await ensureBotPermissions(interaction, PermissionsBitField.Flags.ManageRoles, 'Manage Roles'))) return;
-  const parsed = parseUserList(interaction.options.getString('users', true));
+  const targetUser = interaction.options.getUser('user', true);
   const errFlags = visibilityFlags(interaction);
-  if (!parsed.ids) return interaction.editReply(withVisibility(errorPayload(parsed.error ?? 'Invalid user list'), errFlags));
 
   const transition = mode === 'promote' || mode === 'demote';
   const targetRole = mode === 'demote'
@@ -130,7 +109,7 @@ export async function executeRoleOperation(interaction: ChatInputCommandInteract
     });
   };
 
-  for (const id of parsed.ids) {
+  for (const id of [targetUser.id]) {
     const member = await interaction.guild.members.fetch(id).catch(() => null);
     if (!member) {
       fail(id, id, 'Member is not in this server.');

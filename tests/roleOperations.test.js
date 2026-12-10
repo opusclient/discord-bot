@@ -3,14 +3,14 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { MessageFlags } from 'discord.js';
+import { ApplicationCommandOptionType, MessageFlags } from 'discord.js';
 
 const dir = mkdtempSync(join(tmpdir(), 'opus-role-ops-'));
 process.env.DB_PATH = join(dir, 'roles.sqlite');
 const { db } = await import('../src/db.js');
 const { getTeamRoleHistory } = await import('../src/services/teamRoleHistory.js');
 const { config } = await import('../src/config.js');
-const { parseUserList, executeRoleOperation, targetRoleError, MAX_ROLE_TARGETS } = await import('../src/services/roleOperations.js');
+const { executeRoleOperation, targetRoleError } = await import('../src/services/roleOperations.js');
 const { data: roleDefinition } = await import('../src/commands/role.js');
 const { data: promoteDefinition } = await import('../src/commands/promote.js');
 const { data: demoteDefinition } = await import('../src/commands/demote.js');
@@ -118,7 +118,8 @@ function makeInteraction(mode, users, toRole, fromRole, members) {
     member: { permissions: { has: () => true }, roles: { highest: actorRole,
       cache: new Map([[manager, getRole(manager)], [config.developmentManagementRoleId, getRole(config.developmentManagementRoleId)]]) } },
     options: {
-      getString: key => key === 'users' ? users : key === 'reason' ? 'Team update' : null,
+      getUser: key => (key === 'user' ? { id: users } : null),
+      getString: key => key === 'reason' ? 'Team update' : null,
       getRole: key => key === 'role' || key === 'to_role' ? toRole : key === 'from_role' ? fromRole : null
     },
     deferReply: async value => { changes.push(['defer', value]); },
@@ -134,22 +135,28 @@ const same = (a, b) => assert.deepEqual(new Set(a), new Set(b));
 const getRole = id => roleCache.get(id);
 const resultText = result => JSON.stringify(result);
 
-test('bulk parser supports IDs, mentions and deduplication', () => {
-  assert.deepEqual(parseUserList(ids.first + ', <@!' + ids.second + '>, <@' + ids.first + '>').ids, [ids.first, ids.second]);
-  assert.deepEqual(parseUserList(ids.first + '\n' + ids.second).ids, [ids.first, ids.second]);
-  assert.match(parseUserList('invalid user').error, /Invalid user/);
-  assert.match(parseUserList('').error, /at least one/);
-  assert.equal(MAX_ROLE_TARGETS, 50);
-  assert.match(parseUserList(Array.from({ length: 51 }, (_, i) => String(100000000000000000n + BigInt(i))).join(',')).error, /50/);
-});
-
-test('promote and demote slash command requirements stay asymmetric', () => {
+test('promote, demote and role slash commands target a single Discord User option', () => {
   const command = roleDefinition.toJSON();
   assert.deepEqual(command.options.map(x => x.name), ['add', 'remove', 'sync']);
+  for (const subName of ['add', 'remove']) {
+    const sub = command.options.find(x => x.name === subName);
+    assert.equal(sub.options[0].name, 'user');
+    assert.equal(sub.options[0].type, ApplicationCommandOptionType.User);
+    assert.equal(sub.options[0].required, true);
+  }
+  const syncSub = command.options.find(x => x.name === 'sync');
+  assert.equal(syncSub.options[0].name, 'user');
+  assert.equal(syncSub.options[0].type, ApplicationCommandOptionType.User);
+  assert.equal(syncSub.options[0].required ?? false, false);
+
   const promote = promoteDefinition.toJSON();
   const demote = demoteDefinition.toJSON();
-  assert.deepEqual(promote.options.map(x => x.name), ['users', 'to_role', 'from_role', 'reason']);
-  assert.deepEqual(demote.options.map(x => x.name), ['users', 'from_role', 'to_role', 'reason']);
+  assert.deepEqual(promote.options.map(x => x.name), ['user', 'to_role', 'from_role', 'reason']);
+  assert.deepEqual(demote.options.map(x => x.name), ['user', 'from_role', 'to_role', 'reason']);
+  assert.equal(promote.options[0].type, ApplicationCommandOptionType.User);
+  assert.equal(demote.options[0].type, ApplicationCommandOptionType.User);
+  assert.equal(promote.options[0].required, true);
+  assert.equal(demote.options[0].required, true);
   assert.equal(promote.options[1].required, true);
   assert.equal(promote.options[2].required, false);
   assert.equal(demote.options[1].required, true);

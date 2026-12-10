@@ -420,6 +420,7 @@ test('/role sync exposes hide option, runs bulk sync cleanly, and enforces permi
     member: { roles: { cache: new Map() }, permissions: { has: () => false } },
     options: {
       getSubcommand: () => 'sync',
+      getUser: () => null,
       getString: () => null,
       getBoolean: () => false,
     },

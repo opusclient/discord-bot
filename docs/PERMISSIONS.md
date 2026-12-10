@@ -109,13 +109,13 @@ Example: A Moderator can be granted Development Access to collaborate with devel
 
 | Command | Purpose | Rules |
 | --- | --- | --- |
-| `/role add users role` | Assign a role to up to 50 members | Delegated management role required for team-branch changes; only Founder/Manager can assign management delegation roles |
-| `/role remove users role` | Remove a role | May cascade dependent Developer specialties |
-| `/promote users to_role [from_role]` | Move up a configured branch | Cannot silently demote or cross Staff/Development branches |
-| `/demote users from_role [to_role]` | Move down or clear a branch | `from_role` is required and must match the active source rank |
+| `/role add user role` | Assign a role to a single member | Delegated management role required for team-branch changes; only Founder/Manager can assign management delegation roles |
+| `/role remove user role` | Remove a role from a member | May cascade dependent Developer specialties |
+| `/promote user to_role [from_role]` | Move up a configured branch | Cannot silently demote or cross Staff/Development branches |
+| `/demote user from_role [to_role]` | Move down or clear a branch | `from_role` is required and must match the active source rank |
 | `/addselfrole`, `/removeselfrole` | Maintain public self-role choices | Never permits protected, identity or restricted access roles |
 
-User lists support IDs and mentions. Operations are serialized by member, verified after updates and logged. Promote/demote history stores the initiator, source, destination, removed roles, reason and time for `/info`. Historical operations from before structured recording began do not magically appear in the database.
+Each command targets a single Discord user selected from the native user picker. Operations are verified after updates and logged. Promote/demote history stores the initiator, source, destination, removed roles, reason and time for `/info`. Historical operations from before structured recording began do not magically appear in the database.
 
 **The server owner** is protected from other members' role changes. Independent self-role actions by the owner are a narrowly allowed exception; the owner is not automatically normalized.
 

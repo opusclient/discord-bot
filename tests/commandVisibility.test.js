@@ -32,7 +32,7 @@ test('adding hide is idempotent and preserves required parameter ordering', () =
   installHideOption(data);
   assert.equal(JSON.stringify(data.toJSON()), first);
   const options = data.toJSON().options;
-  assert.deepEqual(options.map(x => x.name), ['users', 'to_role', 'from_role', 'reason', 'hide']);
+  assert.deepEqual(options.map(x => x.name), ['user', 'to_role', 'from_role', 'reason', 'hide']);
   assert.equal(options[1].required, true);
 });
 

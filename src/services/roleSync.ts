@@ -1322,14 +1322,6 @@ export function canAuthorizeRoleSync(interaction: ChatInputCommandInteraction<'c
   return Boolean(interaction.member?.permissions?.has?.(PermissionsBitField.Flags.ManageRoles));
 }
 
-function parseSingleUid(input: string | null | undefined): string | null {
-  const trimmed = String(input ?? '').trim();
-  if (!trimmed) return null;
-  const match = trimmed.match(/^<@!?(\d{17,20})>$/);
-  if (match) return match[1];
-  return /^\d{17,20}$/.test(trimmed) ? trimmed : null;
-}
-
 export async function executeRoleSync(interaction: ChatInputCommandInteraction<'cached'>) {
   const extraFlags = visibilityFlags(interaction);
   await interaction.deferReply({ flags: extraFlags });
@@ -1353,20 +1345,12 @@ export async function executeRoleSync(interaction: ChatInputCommandInteraction<'
     );
   }
 
-  const userInput = interaction.options.getString('user');
+  const targetUser = interaction.options.getUser?.('user') ?? null;
   const dryRun = Boolean(interaction.options.getBoolean('dry_run'));
   const rawDirection = interaction.options.getString('direction');
   const direction: RoleSyncDirection =
     rawDirection === 'hq_to_main' || rawDirection === 'main_to_hq' ? rawDirection : 'auto';
-  const targetUid = parseSingleUid(userInput);
-  if (userInput && !targetUid) {
-    return interaction.editReply(
-      withVisibility(
-        errorPayload('Provide a valid Discord user ID or `@mention`, or leave `user` empty to sync all members.'),
-        extraFlags,
-      ) as Parameters<typeof interaction.editReply>[0],
-    );
-  }
+  const targetUid = targetUser?.id ?? null;
 
   const blocks: string[] = [];
   let totalUpdated = 0;
