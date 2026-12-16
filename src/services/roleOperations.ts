@@ -38,7 +38,6 @@ export function targetRoleError(interaction: ChatInputCommandInteraction<'cached
     }
   }
   if (member.id === interaction.guild.ownerId && !self) return 'The server owner cannot be modified.';
-  if (member.roles.highest.position >= me.roles.highest.position) return 'The target is at or above the bot in the role hierarchy.';
   if (!self && interaction.user.id !== interaction.guild.ownerId &&
       member.roles.highest.position >= interaction.member.roles.highest.position) {
     return 'The target is at or above your role hierarchy.';

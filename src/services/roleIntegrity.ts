@@ -148,7 +148,30 @@ export async function withAuthorizedRoleMutation(
     const id = trackAuthority ? randomUUID() : null;
     if (id) recordIntent(id, member.guild.id, member.id, actorId, before, after, reason);
     try {
-      if (action === 'set') {
+      const me = current.guild.members.me ?? (typeof current.guild.members.fetchMe === 'function'
+        ? await current.guild.members.fetchMe().catch(() => null)
+        : null);
+      const botHighest = me?.roles?.highest?.position ?? 0;
+      const hasRoleAtOrAboveBot = botHighest > 0 && [...current.roles.cache.values()].some(
+        role => role.id !== current.guild.id && typeof role.position === 'number' && role.position >= botHighest
+      );
+      if (hasRoleAtOrAboveBot && typeof current.roles.add === 'function' && typeof current.roles.remove === 'function') {
+        const addedIds = after.filter(roleId => !before.includes(roleId));
+        const removedIds = before.filter(roleId => !after.includes(roleId));
+        for (const roleId of [...addedIds, ...removedIds]) {
+          const role = current.guild.roles.cache.get(roleId);
+          if (role && role.position >= botHighest) {
+            throw new Error(`Role "${role.name}" is at or above the bot in the role hierarchy.`);
+          }
+        }
+        // Singular PUT/DELETE routes succeed on members holding higher roles, whereas PATCH roles.set fails with 50013.
+        for (const roleId of removedIds) {
+          await current.roles.remove(roleId, reason);
+        }
+        for (const roleId of addedIds) {
+          await current.roles.add(roleId, reason);
+        }
+      } else if (action === 'set') {
         await current.roles.set([...new Set([...after, ...[...current.roles.cache.values()].filter(r => r.managed).map(r => r.id)])], reason);
       } else if (action === 'add') {
         await current.roles.add(roles, reason);

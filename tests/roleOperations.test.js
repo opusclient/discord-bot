@@ -76,6 +76,24 @@ function makeMember(id, roleIds) {
           if (!target) throw new Error('Unknown mock role: ' + roleId);
           cache.set(roleId, target);
         }
+      },
+      add: async (roleOrRoles, reason) => {
+        if (Array.isArray(roleOrRoles)) {
+          throw new Error('Expected singular role ID for add() on higher-role member');
+        }
+        const roleId = typeof roleOrRoles === 'string' ? roleOrRoles : roleOrRoles.id;
+        const target = roleCache.get(roleId);
+        if (!target) throw new Error('Unknown mock role: ' + roleId);
+        calls.push({ type: 'add', roleId, reason });
+        cache.set(roleId, target);
+      },
+      remove: async (roleOrRoles, reason) => {
+        if (Array.isArray(roleOrRoles)) {
+          throw new Error('Expected singular role ID for remove() on higher-role member');
+        }
+        const roleId = typeof roleOrRoles === 'string' ? roleOrRoles : roleOrRoles.id;
+        calls.push({ type: 'remove', roleId, reason });
+        cache.delete(roleId);
       }
     },
     user: {
@@ -555,4 +573,47 @@ test('Staff team ping role syncs automatically on Support transitions and reject
   await executeRoleOperation(selfStaff.interaction, 'add');
   assert.equal(selfTarget.calls.length, 0);
   assert.match(JSON.stringify(selfStaff.changes.at(-1)[1]), /synchronized automatically/);
+});
+
+test('Founder owner can promote, demote, and add lower roles for a member holding a role above the bot without calling roles.set', async () => {
+  const supreme = role('123456789012345699', 'Supreme Crown', 120);
+  roleCache.set(supreme.id, supreme);
+  try {
+    const target = makeMember(ids.first, [supreme.id, verified]);
+    target.member.roles.set = async () => {
+      throw new Error('DiscordAPIError[50013]: Missing Permissions (PATCH members fails for higher-role target)');
+    };
+
+    const promote = makeInteraction('promote', ids.first, getRole(moderator), null, new Map([[ids.first, target]]));
+    promote.interaction.user.id = ids.owner;
+    const promoted = await executeRoleOperation(promote.interaction, 'promote');
+    assert.deepEqual(promoted.success, [ids.first]);
+    same(target.member.roles.cache.keys(), [supreme.id, moderator, staffPing, verified]);
+    assert.equal(target.calls.some(c => c.type === 'set'), false);
+    assert.equal(target.calls.some(c => c.type === 'add' && c.roleId === moderator), true);
+
+    const demote = makeInteraction('demote', ids.first, null, getRole(moderator), new Map([[ids.first, target]]));
+    demote.interaction.user.id = ids.owner;
+    const demoted = await executeRoleOperation(demote.interaction, 'demote');
+    assert.deepEqual(demoted.success, [ids.first]);
+    same(target.member.roles.cache.keys(), [supreme.id, verified]);
+    assert.equal(target.calls.some(c => c.type === 'remove' && c.roleId === moderator), true);
+    assert.equal(target.calls.some(c => c.type === 'remove' && c.roleId === staffPing), true);
+
+    // Lower non-owner caller still cannot modify higher-role target
+    const nonOwnerAttempt = makeInteraction('add', ids.first, getRole(artist), null, new Map([[ids.first, target]]));
+    nonOwnerAttempt.interaction.member.roles.cache = new Map([[manager, getRole(manager)]]);
+    nonOwnerAttempt.interaction.member.roles.highest = getRole(manager);
+    const blocked = await executeRoleOperation(nonOwnerAttempt.interaction, 'add');
+    assert.deepEqual(blocked.success, []);
+    assert.match(blocked.records[0].error, /at or above your role hierarchy/);
+
+    // Owner still cannot add a role at or above the bot itself
+    const higherRoleAttempt = makeInteraction('add', ids.first, supreme, null, new Map([[ids.first, target]]));
+    higherRoleAttempt.interaction.user.id = ids.owner;
+    await executeRoleOperation(higherRoleAttempt.interaction, 'add');
+    assert.match(JSON.stringify(higherRoleAttempt.changes.at(-1)[1]), /role is at or above the bot/);
+  } finally {
+    roleCache.delete(supreme.id);
+  }
 });
