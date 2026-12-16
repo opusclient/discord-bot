@@ -1,7 +1,7 @@
 import { visibilityFlags } from './visibility.js';
 import { MessageFlags, PermissionsBitField } from 'discord.js';
 import type { ChatInputCommandInteraction, GuildMember, Guild, Role, Message, PermissionResolvable, EmbedBuilder } from 'discord.js';
-import { config, getGuildConfig, isConfiguredGuildId } from '../config.js';
+import { config, getGuildConfig, hasSupremeAuthority, isConfiguredGuildId } from '../config.js';
 import { errorPayload, isV2Payload, withVisibility } from './embeds.js';
 import type { V2Payload } from './embeds.js';
 
@@ -34,7 +34,7 @@ export function isConfiguredGuild(guildId: string | null): boolean {
 }
 
 export function isAdministrator(member: GuildMember | null | undefined): boolean {
-  return Boolean(member?.permissions?.has?.(PermissionsBitField.Flags.Administrator));
+  return hasSupremeAuthority(member) || Boolean(member?.permissions?.has?.(PermissionsBitField.Flags.Administrator));
 }
 
 export function isModRole(member: GuildMember | null | undefined): boolean {
@@ -53,7 +53,7 @@ export function isBotController(member: GuildMember | null | undefined): boolean
   const cfg = getGuildConfig(member?.guild?.id);
   const ids = cfg.botControlRoleIds ?? [];
   const roles = member?.roles as GuildMember['roles'] | string[] | undefined;
-  return ids.some(id => Array.isArray(roles) ? roles.includes(id) : Boolean(roles?.cache.has(id)));
+  return hasSupremeAuthority(member) || ids.some(id => Array.isArray(roles) ? roles.includes(id) : Boolean(roles?.cache.has(id)));
 }
 
 export async function ensureBotController(interaction: ChatInputCommandInteraction<'cached'>): Promise<boolean> {
@@ -92,7 +92,7 @@ export const selfViewDeniedText = (guildId?: string | null) => {
 // to require the actual Discord permission.
 export function hasModPermission(member: GuildMember | null | undefined, permissionFlag: PermissionResolvable, { modRoleAllowed = true }: { modRoleAllowed?: boolean } = {}): boolean {
   if (!member) return false;
-  if (member.permissions.has(permissionFlag)) return true;
+  if (hasSupremeAuthority(member) || member.permissions.has(permissionFlag)) return true;
   if (isAdministrator(member)) return true;
   return isSeniorModerator(member) || (modRoleAllowed && isModRole(member));
 }
@@ -167,6 +167,7 @@ export async function resolveRole(guild: Guild, input: unknown): Promise<Role | 
 export function roleAssignabilityError(guild: Guild, role: Role | null | undefined): string | null {
   if (!role) return 'That role does not exist. Mention it (`<@&role>`) or provide a role ID.';
   if (role.id === guild.roles.everyone.id) return 'That is the @everyone role - pick a specific role.';
+  if (role.id === getGuildConfig(guild.id).supremeAuthorityRoleId) return 'Supreme Authority membership cannot be changed through bot commands.';
   if (role.managed) return `The **${role.name}** role is managed by an integration and cannot be assigned.`;
   const me = guild.members.me;
   if (me?.permissions.has(PermissionsBitField.Flags.Administrator)) return null;

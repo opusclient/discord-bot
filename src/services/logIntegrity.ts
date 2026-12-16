@@ -56,6 +56,7 @@ type RecoveryResult = {
 
 import { config, configuredGuildIds, getGuildConfig, isConfiguredGuildId, updateFileConfig } from '../config.js';
 import { sendChannelLog } from './log.js';
+import { isOsiExemptActor, isRoleAboveBotExecutor } from './osiCore.js';
 import {
   archiveLogMessage, countArchived, countIncidents, filesForRecovery,
   listActive, listByChannel, markDeleted, markFailed, markRestored,
@@ -368,12 +369,14 @@ export async function onProtectedLogMessageDeleted(message: DeletionEventMessage
     actorId = ownerId;
     basis = 'owner_self';
   }
-  if (isAuthorizedLogDeletion(actorId, ownerId)) {
+  const isOwner = isAuthorizedLogDeletion(actorId, ownerId);
+  const isExempt = isOwner || (actorId ? await isOsiExemptActor(guild, actorId, client?.user?.id, { includeOwner: true }) : false);
+  if (isExempt) {
     if (row) markDeleted(row, {
-      at: detectionTime, actorId, attribution: basis, status: 'owner_deleted'
+      at: detectionTime, actorId, attribution: basis, status: isOwner ? 'owner_deleted' : 'supreme_deleted'
     });
     recordIncident({ channelId, messageId, type: 'message_delete',
-      occurredAt: detectionTime, actorId, attribution: basis, outcome: 'owner_exempt' });
+      occurredAt: detectionTime, actorId, attribution: basis, outcome: isOwner ? 'owner_exempt' : 'supreme_exempt' });
     return true;
   }
   if (!row) {
@@ -439,10 +442,12 @@ export async function onProtectedLogChannelDeleted(channel: GuildChannel | { id:
     const attribution = actor ?? await identifyLogDeletionActor(guild, {
       type: AuditLogEvent.ChannelDelete, targetId: oldId, detectedAt
     });
-    if (isAuthorizedLogDeletion(attribution.actorId, guild.ownerId)) {
+    const isOwner = isAuthorizedLogDeletion(attribution.actorId, guild.ownerId);
+    const isExempt = isOwner || (attribution.actorId ? await isOsiExemptActor(guild, attribution.actorId, client?.user?.id, { includeOwner: true }) : false);
+    if (isExempt) {
       recordIncident({ channelId: oldId, type: 'channel_delete', occurredAt: detectedAt,
         actorId: attribution.actorId, attribution: attribution.attribution,
-        outcome: 'owner_exempt' });
+        outcome: isOwner ? 'owner_exempt' : 'supreme_exempt' });
       return true;
     }
     if (!snapshot || !kind) {
@@ -555,8 +560,12 @@ export async function enforceProtectedLogPermissions(guild: Guild, { dryRun = fa
     const overwrites = channel.permissionOverwrites.cache;
     const everyone = overwrites.get(guild.id);
     const subjects = [guild.id];
+    const botHighest = guild.members?.me?.roles?.highest?.position ?? 0;
     for (const overwrite of overwrites.values()) {
       if (overwrite.id === guild.id || overwrite.id === guild.ownerId) continue;
+      const roleObj = guild.roles?.cache?.get?.(overwrite.id);
+      if (roleObj && botHighest > 0 && roleObj.position > botHighest) continue;
+      if (!roleObj && await isRoleAboveBotExecutor(guild, overwrite.id)) continue;
       if ((overwrite.allow?.bitfield ?? 0n) & flags) subjects.push(overwrite.id);
     }
     for (const id of [...new Set(subjects)]) {

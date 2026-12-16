@@ -23,6 +23,7 @@ import {
   isEligibleTeamMember,
   maskEmailAddress,
   syncAllPendingEmailVerifications,
+  reconcileReviewSuspendedEmails,
   syncCloudflareEmailRecords,
   verifyMemberEmail,
 } from './emailService.js';
@@ -434,6 +435,7 @@ export async function runEmailVerificationPoll(client: Client, { forceFullSync =
 
     let activated: Array<{ state: 'verified_activated' | 'verified_changed'; account: EmailAccountRecord; checkedEmail: string }> = [];
     if (dueFullSync) {
+      await reconcileReviewSuspendedEmails(guild);
       const summary = await syncCloudflareEmailRecords(guild, { actorId: 'system' });
       lastFullSyncAt = Date.now();
       activated = summary?.autoActivated ?? [];

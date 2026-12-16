@@ -1,4 +1,4 @@
-import { getGuildConfig } from '../config.js';
+import { getGuildConfig, hasSupremeAuthority } from '../config.js';
 import { roleFamily } from './roleBranchPolicy.js';
 import type { RoleFamily } from './roleBranchPolicy.js';
 
@@ -26,7 +26,7 @@ export function isTeamManagementRole(role: RoleReference | null | undefined, gui
 }
 
 export function isFounder(interaction: RoleContext): boolean {
-  return interaction.user.id === interaction.guild.ownerId;
+  return interaction.user.id === interaction.guild.ownerId || hasSupremeAuthority(interaction.member, guildIdFromContext(interaction));
 }
 
 export function isManagerPlus(interaction: RoleContext): boolean {

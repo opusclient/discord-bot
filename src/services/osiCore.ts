@@ -1,6 +1,6 @@
 import { ActionRowBuilder, AuditLogEvent, ButtonBuilder, ChannelType, EmbedBuilder, PermissionFlagsBits } from 'discord.js';
 import type { Guild, GuildAuditLogsEntry, Role } from 'discord.js';
-import { config, getGuildConfig } from '../config.js';
+import { config, getGuildConfig, hasSupremeAuthority } from '../config.js';
 import { db } from '../db.js';
 import { AuthorityDecisionStore } from './authorityDecisions.js';
 import type { RoleConfiguration } from './authorityDecisions.js';
@@ -199,6 +199,7 @@ export function protectedRoleIds(guildId?: string | null): Set<string> {
     cfg.staffPingRoleId,
     cfg.botRoleId,
     ...(cfg.protectedRoleIds ?? []),
+    cfg.supremeAuthorityRoleId,
   ].filter(Boolean));
 }
 
@@ -215,15 +216,151 @@ export function getDangerousPermissionNames(
   return flagNames.filter(name => (bits & (PermissionFlagsBits[name] ?? 0n)) !== 0n);
 }
 
+export async function isTrustedSupremeAuthority(guild: Guild, actorId: string | null | undefined): Promise<boolean> {
+  if (!actorId || !getGuildConfig(guild.id).supremeAuthorityRoleId) return false;
+  if (db.prepare("SELECT 1 FROM osi_quarantines WHERE guild_id=? AND user_id=? AND status='active' LIMIT 1").get(guild.id, actorId)) return false;
+  const roleId = getGuildConfig(guild.id).supremeAuthorityRoleId;
+  const snapshot = db.prepare('SELECT roles_json FROM authority_member_snapshots WHERE guild_id=? AND member_id=?').get(guild.id, actorId);
+  if (!snapshot || !JSON.parse(String(snapshot.roles_json)).includes(roleId)) return false;
+  const member = await guild.members.fetch({ user: actorId, force: true, cache: true }).catch(() => null);
+  return Boolean(member && !member.user?.bot && hasSupremeAuthority(member, guild.id));
+}
+
+type OsiRoleLike = { id?: string; position?: number; managed?: boolean };
+type OsiMemberLike = {
+  id?: string;
+  user?: { bot?: boolean } | null;
+  roles?: {
+    highest?: OsiRoleLike | null;
+    cache?: { values?: () => Iterable<unknown> } | null;
+  } | null;
+};
+export type OsiActorGuildLike = {
+  id?: string;
+  ownerId: string;
+  client?: { user?: { id?: string } | null };
+  members?: {
+    me?: OsiMemberLike | null;
+    fetchMe?: () => Promise<OsiMemberLike | null>;
+    cache?: { get?: (id: string) => OsiMemberLike | undefined };
+    fetch?: (opts: { user: string; force?: boolean; cache?: boolean }) => Promise<OsiMemberLike | null>;
+  };
+};
+
+function asActorGuild(guild: Guild | OsiActorGuildLike): OsiActorGuildLike {
+  return guild as unknown as OsiActorGuildLike;
+}
+
+function hasActiveOsiQuarantine(guildId: string | undefined, actorId: string): boolean {
+  if (!guildId) return false;
+  return Boolean(db.prepare("SELECT 1 FROM osi_quarantines WHERE guild_id=? AND user_id=? AND status='active' LIMIT 1").get(guildId, actorId));
+}
+
+function iterateMemberRoles(cache: unknown): OsiRoleLike[] {
+  if (!cache || typeof cache !== 'object') return [];
+  const valuesFn = (cache as { values?: () => Iterable<unknown> }).values;
+  if (typeof valuesFn !== 'function') return [];
+  const roles: OsiRoleLike[] = [];
+  for (const entry of valuesFn.call(cache)) {
+    if (Array.isArray(entry) && entry.length === 2 && entry[1] && typeof entry[1] === 'object') {
+      roles.push(entry[1] as OsiRoleLike);
+    } else if (entry && typeof entry === 'object') {
+      roles.push(entry as OsiRoleLike);
+    }
+  }
+  return roles;
+}
+
+function highestBotRolePosition(guildId: string, me: OsiMemberLike | null | undefined): number | null {
+  if (!me?.roles) return null;
+  let highest = typeof me.roles.highest?.position === 'number' && me.roles.highest.id !== guildId
+    ? me.roles.highest.position
+    : 0;
+  for (const role of iterateMemberRoles(me.roles.cache)) {
+    if (role.id !== guildId && typeof role.position === 'number' && role.position > highest) {
+      highest = role.position;
+    }
+  }
+  return highest > 0 ? highest : null;
+}
+
+function highestActorRolePosition(guildId: string, member: OsiMemberLike | null | undefined): number {
+  if (!member || member.user?.bot || !member.roles) return 0;
+  const cachedRoles = iterateMemberRoles(member.roles.cache);
+  if (cachedRoles.length > 0) {
+    let highest = 0;
+    for (const role of cachedRoles) {
+      if (role.id !== guildId && !role.managed && typeof role.position === 'number' && role.position > highest) {
+        highest = role.position;
+      }
+    }
+    return highest;
+  }
+  const top = member.roles.highest;
+  if (top && top.id !== guildId && !top.managed && typeof top.position === 'number') {
+    return top.position;
+  }
+  return 0;
+}
+
+export function hasCachedRoleAboveBot(guild: Guild | OsiActorGuildLike, actorId: string | null | undefined): boolean {
+  const g = asActorGuild(guild);
+  if (!g.id || !actorId || hasActiveOsiQuarantine(g.id, actorId)) return false;
+  const botHighest = highestBotRolePosition(g.id, g.members?.me ?? null);
+  if (botHighest === null) return false;
+  const member = g.members?.cache?.get?.(actorId) ?? null;
+  return highestActorRolePosition(g.id, member) > botHighest;
+}
+
+/**
+ * Check whether an actor holds a live non-managed role strictly above the bot's highest role.
+ * Never rely on stale DB snapshots alone, and never exempt actively quarantined actors.
+ */
+export async function isRoleAboveBotExecutor(guild: Guild | OsiActorGuildLike, actorId: string | null | undefined): Promise<boolean> {
+  const g = asActorGuild(guild);
+  if (!g.id || !actorId || hasActiveOsiQuarantine(g.id, actorId)) return false;
+  const me = g.members?.me
+    ?? (typeof g.members?.fetchMe === 'function' ? await g.members.fetchMe().catch(() => null) : null);
+  const botHighest = highestBotRolePosition(g.id, me);
+  if (botHighest === null) return false;
+  const fetched = typeof g.members?.fetch === 'function'
+    ? await g.members.fetch({ user: actorId, force: true, cache: true }).catch(() => null)
+    : null;
+  const member = fetched ?? g.members?.cache?.get?.(actorId) ?? null;
+  return highestActorRolePosition(g.id, member) > botHighest;
+}
+
 export function isOsiExemptExecutor(
-  guild: { id?: string; ownerId: string; client?: { user?: { id?: string } | null } },
+  guild: Guild | OsiActorGuildLike,
   actorId: string | null | undefined,
   clientId?: string | null
 ): boolean {
+  const g = asActorGuild(guild);
   if (!actorId) return false;
-  const selfId = clientId ?? guild.client?.user?.id ?? null;
-  if (actorId === guild.ownerId || (selfId && actorId === selfId)) return true;
-  return (getGuildConfig(guild.id).osi?.exemptExecutorIds ?? []).includes(actorId);
+  const selfId = clientId ?? g.client?.user?.id ?? null;
+  if (actorId === g.ownerId || (selfId && actorId === selfId)) return true;
+  if ((getGuildConfig(g.id).osi?.exemptExecutorIds ?? []).includes(actorId)) return true;
+  return hasCachedRoleAboveBot(g, actorId);
+}
+
+/**
+ * Async exemption check resolving live Discord role hierarchy (roles strictly above bot's highest role)
+ * alongside owner, self-bot, and configured exempt executor IDs.
+ */
+export async function isOsiExemptActor(
+  guild: Guild | OsiActorGuildLike,
+  actorId: string | null | undefined,
+  clientId?: string | null,
+  options?: { includeOwner?: boolean }
+): Promise<boolean> {
+  const g = asActorGuild(guild);
+  if (!actorId) return false;
+  const includeOwner = options?.includeOwner ?? true;
+  const selfId = clientId ?? g.client?.user?.id ?? null;
+  if (selfId && actorId === selfId) return true;
+  if (includeOwner && actorId === g.ownerId) return true;
+  if ((getGuildConfig(g.id).osi?.exemptExecutorIds ?? []).includes(actorId)) return true;
+  return isRoleAboveBotExecutor(g, actorId);
 }
 
 export function isTrustedBotId(guild: { id?: string; client?: { user?: { id?: string } | null } }, botId: string | null | undefined): boolean {

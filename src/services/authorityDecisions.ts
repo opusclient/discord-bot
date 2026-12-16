@@ -83,6 +83,7 @@ export type AuthorityDecisionInput = {
   actorId: string;
   ownerId: string;
   actorIsManager?: boolean;
+  actorIsSupreme?: boolean;
   action: string;
   restore?: RestoreHandler | null;
 };
@@ -245,7 +246,7 @@ export class AuthorityDecisionStore {
     }
   }
 
-  async decide({ incidentId, actorId, ownerId, actorIsManager = false, action, restore }: AuthorityDecisionInput): Promise<AuthorityIncident> {
+  async decide({ incidentId, actorId, ownerId, actorIsManager = false, actorIsSupreme = false, action, restore }: AuthorityDecisionInput): Promise<AuthorityIncident> {
     if (!['keep', 'restore'].includes(action)) throw new Error('Invalid authority decision');
     if (this.active.has(incidentId)) throw new Error('Incident is already being processed');
     this.active.add(incidentId);
@@ -255,37 +256,40 @@ export class AuthorityDecisionStore {
       const isFounder = actorId === ownerId;
       const involved = [incident.executor_id, incident.target_id, incident.beneficiary_id,
         ...(incident.context.involvedUserIds ?? [])].filter(Boolean).includes(actorId);
-      if (!isFounder && (!actorIsManager || involved)) {
-        throw new Error(involved ? 'Manager involved in incident cannot review it' : 'Only Founder or unrelated Manager may review');
+      const isSupreme = actorIsSupreme && !involved;
+      if (!isFounder && !isSupreme && (!actorIsManager || involved)) {
+        throw new Error(involved ? 'A reviewer involved in an incident cannot review it' : 'Only Founder, independent Supreme Authority or unrelated Manager may review');
       }
       if (action === 'keep') {
         if (incident.status !== 'pending') throw new Error('Only pending incidents can be kept');
         return this.updateWithJournal(incident, {
-          status: isFounder ? 'kept_founder' : 'kept_manager',
+          status: isSupreme ? 'kept_supreme' : isFounder ? 'kept_founder' : 'kept_manager',
           decision_actor_id: actorId,
           decision_at: Date.now()
-        }, isFounder ? 'founder_keep' : 'manager_keep', actorId, { previousStatus: incident.status });
+        }, isSupreme ? 'supreme_keep' : isFounder ? 'founder_keep' : 'manager_keep', actorId, { previousStatus: incident.status });
       }
-      if (!['pending', 'kept_manager', 'kept_founder', 'restore_failed'].includes(incident.status)) {
+      if (!['pending', 'kept_manager', 'kept_founder', 'kept_supreme', 'restore_failed'].includes(incident.status)) {
         throw new Error('Incident cannot be restored in this state');
       }
-      if (!isFounder && incident.status !== 'pending') {
+      if (incident.status === 'kept_supreme' && !isSupreme) throw new Error('Only independent Supreme Authority may override a Supreme Authority decision');
+      if (!isFounder && !isSupreme && incident.status !== 'pending') {
         throw new Error('Only Founder may override an earlier decision');
       }
       if (typeof restore !== 'function') throw new Error('Restoration callback is required');
-      const override = incident.status === 'kept_manager' && isFounder;
+      const supremeOverride = isSupreme && ['kept_manager', 'kept_founder', 'kept_supreme'].includes(incident.status);
+      const override = !supremeOverride && incident.status === 'kept_manager' && isFounder;
       const waiting = this.updateWithJournal(incident, {
         status: 'restore_pending',
         restoration_actor_id: actorId,
         last_error: null
-      }, override ? 'founder_veto_requested' : 'restore_requested', actorId, { previousStatus: incident.status });
+      }, supremeOverride ? 'supreme_veto_requested' : override ? 'founder_veto_requested' : 'restore_requested', actorId, { previousStatus: incident.status });
       try {
         const result = await restore(waiting);
         if (result?.verified !== true) throw new Error('Restoration was not verified');
         return this.updateWithJournal(waiting, {
-          status: override ? 'founder_revoked' : 'restored',
+          status: supremeOverride ? 'supreme_revoked' : override ? 'founder_revoked' : 'restored',
           restoration_at: Date.now()
-        }, override ? 'founder_veto_applied' : 'restore_verified', actorId, { verified: true });
+        }, supremeOverride ? 'supreme_veto_applied' : override ? 'founder_veto_applied' : 'restore_verified', actorId, { verified: true });
       } catch (error) {
         this.updateWithJournal(waiting, {
           status: 'restore_failed',

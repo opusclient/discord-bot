@@ -134,3 +134,26 @@ test('Automatic restoration records bot identity instead of impersonating Founde
   assert.equal(store.verifyJournal(guildId), true);
   db.close();
 });
+
+
+test('Independent Supreme Authority can overturn a Founder decision with a verified restoration', async () => {
+  const { db, store, incident } = fixture();
+  const supreme = '888888888888888888';
+  await store.decide({ incidentId: incident.id, actorId: ownerId, ownerId, action: 'keep' });
+  const result = await store.decide({ incidentId: incident.id, actorId: supreme, ownerId, actorIsSupreme: true, action: 'restore', restore: async () => ({ verified: true }) });
+  assert.equal(result.status, 'supreme_revoked');
+  assert.equal(result.restoration_actor_id, supreme);
+  assert.equal(store.verifyJournal(guildId), true);
+  db.close();
+});
+
+test('Founder cannot reverse a Supreme Authority keep and an involved Supreme reviewer cannot self-approve', async () => {
+  const { db, store, incident } = fixture();
+  const supreme = '888888888888888888';
+  await assert.rejects(store.decide({ incidentId: incident.id, actorId: offenderId, ownerId, actorIsSupreme: true, action: 'keep' }), /involved/);
+  await store.decide({ incidentId: incident.id, actorId: supreme, ownerId, actorIsSupreme: true, action: 'keep' });
+  assert.equal(store.get(incident.id).status, 'kept_supreme');
+  await assert.rejects(store.decide({ incidentId: incident.id, actorId: ownerId, ownerId, action: 'restore', restore: async () => ({ verified: true }) }), /Only independent Supreme Authority/);
+  assert.equal(store.verifyJournal(guildId), true);
+  db.close();
+});

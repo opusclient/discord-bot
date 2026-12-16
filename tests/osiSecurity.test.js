@@ -10,6 +10,7 @@ const cfgPath = path.join(dir, 'config.json');
 copyFileSync(process.env.CONFIG_PATH || path.resolve('config.json'), cfgPath);
 process.env.CONFIG_PATH = cfgPath;
 process.env.DB_PATH = path.join(dir, 'osi.sqlite');
+process.env.LOG_INTEGRITY_DIR = path.join(dir, 'archive');
 process.env.OPUS_SECURITY_MODE = 'enforce';
 process.env.OPUS_AUTHORITY_MODE = 'enforce';
 
@@ -22,6 +23,7 @@ const {
   handleBotJoinSecurity,
   handleOsiButtonInteraction,
   isMemberQuarantined,
+  releaseQuarantine,
 } = await import('../src/services/osiAntiNuke.js');
 const {
   getChannelSnapshot,
@@ -32,10 +34,20 @@ const {
 } = await import('../src/services/osiStructure.js');
 const {
   acceptCurrentAuthorityBaseline,
+  evaluateMemberRoleUpdate,
+  evaluateRoleDefinitionCreate,
+  evaluateRoleDefinitionDelete,
   evaluateRoleDefinitionUpdate,
   initializeAuthorityIntegrity,
   withAuthorizedRoleMutation,
+  isMemberUnderAuthorityReview,
 } = await import('../src/services/roleIntegrity.js');
+const getSnapshot = (guildId, memberId) => {
+  const row = db.prepare('SELECT roles_json FROM authority_member_snapshots WHERE guild_id=? AND member_id=?').get(guildId, memberId);
+  return row ? JSON.parse(String(row.roles_json)) : null;
+};
+const { isOsiExemptActor, isOsiExemptExecutor } = await import('../src/services/osiCore.js');
+const { onProtectedLogChannelDeleted } = await import('../src/services/logIntegrity.js');
 const { execute: executeSecurity } = await import('../src/commands/security.js');
 
 const ownerId = '777777777777777777';
@@ -284,6 +296,9 @@ test('Anti-Nuke strips dangerous roles and quarantines non-exempt Manager on bur
   assert.equal(isMemberQuarantined(guild.id, attackerId), false);
   assert.equal(attacker.roles.cache.has(config.roleBranches.manager), true);
   assert.equal(attacker.roles.cache.has(config.roleBranches.staff[2]), true);
+  assert.equal(isMemberUnderAuthorityReview(guild.id, attackerId), false);
+  assert.equal(db.prepare('SELECT status FROM authority_incidents WHERE id=?').get(q.incident_id).status, 'quarantine_released');
+  assert.equal(db.prepare('SELECT event_type FROM authority_decision_journal WHERE incident_id=? ORDER BY id DESC LIMIT 1').get(q.incident_id).event_type, 'quarantine_release_verified');
 });
 
 test('Server Owner and Opus System are strictly exempt from Anti-Nuke even past thresholds', async () => {
@@ -440,4 +455,269 @@ test('/security command restricts non-owners and supports status, snapshot and u
     editReply: async payload => { snapReplies.push(payload); },
   });
   assert.match(JSON.stringify(snapReplies[0]), /baseline snapshot saved/i);
+});
+
+
+test('Quarantine release leaves both records open when a required role cannot be restored', async () => {
+  clearAntiNukeWindows();
+  const { guild, addMember } = createMockGuild();
+  const subjectId = '790000000000000125';
+  const attacker = addMember(subjectId, [config.verifiedRoleId, config.roleBranches.manager, config.roleBranches.staff[2]]);
+  acceptCurrentAuthorityBaseline(guild, { epochKey: 'osi-release-failure' });
+  await initializeAuthorityIntegrity(guild);
+  for (const id of ['release-fail-1', 'release-fail-2']) {
+    await handleAuditLogSecurity({ id, action: AuditLogEvent.ChannelDelete, executorId: subjectId, targetId: id, createdTimestamp: Date.now() }, guild, guild.client);
+  }
+  const q = getActiveQuarantine(guild.id, subjectId);
+  assert.ok(q);
+  const role = guild.roles.cache.get(config.roleBranches.staff[2]);
+  role.position = 100;
+  const result = await releaseQuarantine(guild, q.id, ownerId);
+  assert.equal(result.ok, false);
+  assert.equal(isMemberQuarantined(guild.id, subjectId), true);
+  assert.equal(db.prepare('SELECT status FROM authority_incidents WHERE id=?').get(q.incident_id).status, 'pending');
+  assert.equal(attacker.roles.cache.has(config.roleBranches.staff[2]), false);
+  role.position = 14;
+  assert.equal((await releaseQuarantine(guild, q.id, ownerId)).ok, true);
+});
+
+test('Supreme Authority requires the configured role and a prior trusted snapshot for recorded role changes', async () => {
+  clearAntiNukeWindows();
+  const previous = config.supremeAuthorityRoleId;
+  const supremeRoleId = '790000000000000123';
+  const supremeUserId = '790000000000000124';
+  config.supremeAuthorityRoleId = supremeRoleId;
+  try {
+    const { guild, addRole, addMember } = createMockGuild();
+    const target = addMember('790000000000000126', [config.verifiedRoleId]);
+    addRole(supremeRoleId, 'Supreme Authority', 35, PermissionFlagsBits.Administrator);
+    addMember(supremeUserId, [supremeRoleId]);
+    acceptCurrentAuthorityBaseline(guild, { epochKey: 'supreme-role-policy' });
+    await initializeAuthorityIntegrity(guild);
+    const event = { id: 'supreme-verified-role-change', action: AuditLogEvent.MemberRoleUpdate, executorId: supremeUserId, targetId: target.id, createdTimestamp: Date.now(), changes: [{ key: '$add', new: [{ id: config.roleBranches.manager }] }] };
+    await handleAuditLogSecurity(event, guild, guild.client);
+    assert.equal(isMemberQuarantined(guild.id, supremeUserId), false);
+    assert.ok(db.prepare("SELECT 1 FROM osi_security_events WHERE actor_id=? AND action_taken='supreme_role_change_recorded'").get(supremeUserId));
+    await assert.rejects(withAuthorizedRoleMutation(target, { action: 'add', roles: supremeRoleId, reason: 'Invalid Supreme Authority assignment' }), /Supreme Authority membership/);
+  } finally {
+    config.supremeAuthorityRoleId = previous;
+  }
+});
+
+test('Roles strictly higher than the bot are exempt across Anti-Nuke, Structure Guard, and Authority Enforce', async () => {
+  clearAntiNukeWindows();
+  const previousSupreme = config.supremeAuthorityRoleId;
+  config.supremeAuthorityRoleId = undefined;
+  try {
+    const { guild, bans, setAudit, addRole, addMember } = createMockGuild();
+    const supremeActorId = '790000000000000201';
+    const equalPosActorId = '790000000000000202';
+    const supremeBotActorId = '790000000000000203';
+    const managedHighActorId = '790000000000000204';
+    const targetId = '790000000000000205';
+
+    const supremeRole = addRole('790000000000000301', '𓆩⚴𓆪', 35, PermissionFlagsBits.Administrator, false);
+    const equalRole = addRole('790000000000000302', 'EqualRank', 30, PermissionFlagsBits.Administrator, false);
+    const managedHighRole = addRole('790000000000000303', 'ManagedHigh', 36, 0n, true);
+
+    addMember(supremeActorId, [supremeRole.id]);
+    addMember(equalPosActorId, [equalRole.id]);
+    addMember(supremeBotActorId, [supremeRole.id], true);
+    addMember(managedHighActorId, [managedHighRole.id]);
+    const target = addMember(targetId, [config.verifiedRoleId]);
+
+    const guardedChannel = await guild.channels.create({
+      name: 'public-chat',
+      type: ChannelType.GuildText,
+      permissionOverwrites: [{ id: config.guildId, type: 0, allow: 0n, deny: 0n }],
+    });
+    const modRole = guild.roles.cache.get(config.roleBranches.staff[3]);
+
+    acceptCurrentAuthorityBaseline(guild, { epochKey: 'higher-role-exemption' });
+    await initializeAuthorityIntegrity(guild);
+    await initializeOsiStructure(guild, guild.client);
+
+    // Hierarchy boundary checks
+    assert.equal(isOsiExemptExecutor(guild, supremeActorId, botId), true);
+    assert.equal(await isOsiExemptActor(guild, supremeActorId, botId), true);
+    assert.equal(await isOsiExemptActor(guild, equalPosActorId, botId), false);
+    assert.equal(await isOsiExemptActor(guild, supremeBotActorId, botId), false);
+    assert.equal(await isOsiExemptActor(guild, managedHighActorId, botId), false);
+    assert.equal(await isOsiExemptActor(guild, ownerId, botId), true);
+
+    // 1) Anti-Nuke: higher-role non-owner is NOT quarantined on ChannelDelete burst or unapproved BotAdd
+    await handleAuditLogSecurity(
+      { id: 'sup-del-1', action: AuditLogEvent.ChannelDelete, executorId: supremeActorId, targetId: '111', createdTimestamp: Date.now() },
+      guild,
+      guild.client
+    );
+    await handleAuditLogSecurity(
+      { id: 'sup-del-2', action: AuditLogEvent.ChannelDelete, executorId: supremeActorId, targetId: '112', createdTimestamp: Date.now() },
+      guild,
+      guild.client
+    );
+    assert.equal(isMemberQuarantined(guild.id, supremeActorId), false);
+
+    setAudit([{
+      id: 'sup-bot-1',
+      action: AuditLogEvent.BotAdd,
+      executorId: supremeActorId,
+      targetId: rogueBotId,
+      createdTimestamp: Date.now(),
+    }]);
+    const rogueBot = addMember(rogueBotId, [], true);
+    assert.equal(await handleBotJoinSecurity(rogueBot, guild.client), false);
+    assert.equal(bans.some(b => b.id === rogueBotId), false);
+    assert.equal(isMemberQuarantined(guild.id, supremeActorId), false);
+
+    // 2) Structure Guard: overwrite edits & channel deletes by higher-role actor are trusted and NOT reverted
+    const beforeChannel = {
+      ...guardedChannel,
+      permissionOverwrites: { cache: new Collection(guardedChannel.permissionOverwrites.cache) },
+    };
+    await guardedChannel.permissionOverwrites.set([
+      { id: config.guildId, type: 0, allow: PermissionFlagsBits.Administrator, deny: 0n },
+    ]);
+    setAudit([{
+      id: 'sup-ow-1',
+      action: AuditLogEvent.ChannelOverwriteUpdate,
+      executorId: supremeActorId,
+      targetId: guardedChannel.id,
+      createdTimestamp: Date.now(),
+    }]);
+    assert.equal(await handleOsiChannelUpdate(beforeChannel, guardedChannel, guild.client), false);
+    assert.equal(
+      guardedChannel.permissionOverwrites.cache.get(config.guildId)?.allow?.bitfield,
+      PermissionFlagsBits.Administrator
+    );
+
+    await guardedChannel.delete();
+    setAudit([{
+      id: 'sup-ch-del-1',
+      action: AuditLogEvent.ChannelDelete,
+      executorId: supremeActorId,
+      targetId: guardedChannel.id,
+      createdTimestamp: Date.now(),
+    }]);
+    assert.equal(await handleOsiChannelDelete(guardedChannel, guild.client), true);
+    assert.equal(guild.channels.cache.has(guardedChannel.id), false);
+    assert.ok(getChannelSnapshot(guild.id, guardedChannel.id)?.deleted_at);
+
+    // 2b) Protected log channel deleted by higher-role non-owner is NOT recreated
+    const prevAuditLogChannelId = config.auditLogChannelId;
+    const logChan = await guild.channels.create({ name: 'audit-log-test', type: ChannelType.GuildText });
+    config.auditLogChannelId = logChan.id;
+    try {
+      await logChan.delete();
+      setAudit([{
+        id: 'sup-log-ch-del-1',
+        action: AuditLogEvent.ChannelDelete,
+        executorId: supremeActorId,
+        targetId: logChan.id,
+        createdTimestamp: Date.now(),
+      }]);
+      const handled = await onProtectedLogChannelDeleted(logChan, guild.client, { detectedAt: Date.now() });
+      assert.equal(handled, true);
+      assert.equal(guild.channels.cache.has(logChan.id), false);
+      assert.equal(
+        db.prepare("SELECT outcome FROM log_integrity_incidents WHERE channel_id=? ORDER BY id DESC LIMIT 1").get(logChan.id)?.outcome,
+        'supreme_exempt'
+      );
+    } finally {
+      config.auditLogChannelId = prevAuditLogChannelId;
+    }
+
+    // 3) Role integrity (enforce mode): multi-click MemberRoleUpdate by higher-role non-owner & owner do NOT revert
+    await target.roles.add([config.roleBranches.manager, config.roleBranches.staff[2]]);
+    setAudit([
+      {
+        id: 'sup-mru-1',
+        action: AuditLogEvent.MemberRoleUpdate,
+        executorId: supremeActorId,
+        targetId,
+        createdTimestamp: Date.now(),
+        changes: [{ key: '$add', new: [{ id: config.roleBranches.manager }] }],
+      },
+      {
+        id: 'sup-mru-2',
+        action: AuditLogEvent.MemberRoleUpdate,
+        executorId: supremeActorId,
+        targetId,
+        createdTimestamp: Date.now(),
+        changes: [{ key: '$add', new: [{ id: config.roleBranches.staff[2] }] }],
+      },
+    ]);
+    await evaluateMemberRoleUpdate(target, target);
+    assert.equal(target.roles.cache.has(config.roleBranches.manager), true);
+    assert.equal(target.roles.cache.has(config.roleBranches.staff[2]), true);
+    assert.ok(getSnapshot(guild.id, targetId).includes(config.roleBranches.manager));
+    assert.ok(getSnapshot(guild.id, targetId).includes(config.roleBranches.staff[2]));
+
+    await target.roles.add(config.roleBranches.staff[3]);
+    setAudit([{
+      id: 'owner-mru-1',
+      action: AuditLogEvent.MemberRoleUpdate,
+      executorId: ownerId,
+      targetId,
+      createdTimestamp: Date.now(),
+      changes: [{ key: '$add', new: [{ id: config.roleBranches.staff[3] }] }],
+    }]);
+    await evaluateMemberRoleUpdate(target, target);
+    assert.equal(target.roles.cache.has(config.roleBranches.staff[3]), true);
+    assert.ok(getSnapshot(guild.id, targetId).includes(config.roleBranches.staff[3]));
+
+    // Role create/edit/delete by higher-role actor do NOT revert
+    await modRole.edit({ permissions: PermissionFlagsBits.Administrator });
+    setAudit([{
+      id: 'sup-ru-1',
+      action: AuditLogEvent.RoleUpdate,
+      executorId: supremeActorId,
+      targetId: modRole.id,
+      createdTimestamp: Date.now(),
+    }]);
+    await evaluateRoleDefinitionUpdate(null, modRole);
+    assert.equal(modRole.permissions.bitfield, PermissionFlagsBits.Administrator);
+
+    const tempRole = await guild.roles.create({ name: 'SupremeTemp', permissions: 0n });
+    setAudit([{
+      id: 'sup-rc-1',
+      action: AuditLogEvent.RoleCreate,
+      executorId: supremeActorId,
+      targetId: tempRole.id,
+      createdTimestamp: Date.now(),
+    }]);
+    await evaluateRoleDefinitionCreate(tempRole);
+    assert.ok(db.prepare('SELECT 1 FROM authority_role_snapshots WHERE guild_id=? AND role_id=?').get(guild.id, tempRole.id));
+
+    await tempRole.delete();
+    setAudit([{
+      id: 'sup-rd-1',
+      action: AuditLogEvent.RoleDelete,
+      executorId: supremeActorId,
+      targetId: tempRole.id,
+      createdTimestamp: Date.now(),
+    }]);
+    await evaluateRoleDefinitionDelete({ guild, id: tempRole.id });
+    assert.equal(db.prepare('SELECT 1 FROM authority_role_snapshots WHERE guild_id=? AND role_id=?').get(guild.id, tempRole.id), undefined);
+
+    // 4) Non-exempt equal-position actor (<= botHighest) IS still strictly reverted & audited in enforce mode
+    const beforeSnapshot = [...getSnapshot(guild.id, targetId)];
+    await target.roles.remove(config.roleBranches.staff[3]);
+    setAudit([{
+      id: 'eq-mru-1',
+      action: AuditLogEvent.MemberRoleUpdate,
+      executorId: equalPosActorId,
+      targetId,
+      createdTimestamp: Date.now(),
+      changes: [{ key: '$remove', new: [{ id: config.roleBranches.staff[3] }] }],
+    }]);
+    await evaluateMemberRoleUpdate(target, target);
+    assert.deepEqual([...target.roles.cache.keys()].sort(), beforeSnapshot.sort());
+    assert.equal(
+      db.prepare("SELECT status FROM authority_incidents WHERE guild_id=? AND executor_id=? ORDER BY id DESC LIMIT 1").get(guild.id, equalPosActorId)?.status,
+      'restored'
+    );
+  } finally {
+    config.supremeAuthorityRoleId = previousSupreme;
+  }
 });

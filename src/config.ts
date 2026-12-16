@@ -47,6 +47,7 @@ const DEFAULT_GUILD_CONFIG = {
   serverManagedByOpusManager: true,
   overlay: { enabled: true, eventChannelId: '' },
   protectedRoleIds: [] as string[],
+  supremeAuthorityRoleId: '',
   developmentAccessRoleId: '',
   staffManagementRoleId: '',
   developmentManagementRoleId: '',
@@ -305,6 +306,15 @@ export function getGuildConfig(guildId?: string | null): GuildConfig {
     },
     override,
   );
+}
+
+export function hasSupremeAuthority(member: { roles?: { cache?: { has(id: string): boolean } } | string[]; guild?: { id?: string } } | null | undefined, guildId?: string | null): boolean {
+  const id = guildId ?? member?.guild?.id;
+  if (!id || !isConfiguredGuildId(id) || (member?.guild?.id && member.guild.id !== id)) return false;
+  const roleId = getGuildConfig(id).supremeAuthorityRoleId;
+  if (!roleId || !member) return false;
+  const roles = member.roles;
+  return Array.isArray(roles) ? roles.includes(roleId) : Boolean(roles?.cache?.has(roleId));
 }
 
 function applyPatchToObject(target: Record<string, unknown>, patch: Record<string, unknown>): void {

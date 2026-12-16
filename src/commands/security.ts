@@ -3,7 +3,7 @@ import type { ChatInputCommandInteraction } from 'discord.js';
 import { getGuildConfig } from '../config.js';
 import { db } from '../db.js';
 import { getActiveQuarantine, listActiveQuarantines, releaseQuarantine } from '../services/osiAntiNuke.js';
-import { getAlertChannelId, osiMode } from '../services/osiCore.js';
+import { getAlertChannelId, isTrustedSupremeAuthority, osiMode } from '../services/osiCore.js';
 import { restoreMissingStructure, snapshotAllGuildStructure, structureStats } from '../services/osiStructure.js';
 import { acceptCurrentAuthorityBaseline } from '../services/roleIntegrity.js';
 import { buildV2Payload, errorPayload, quoteLine, successPayload, withVisibility } from '../utils/embeds.js';
@@ -41,15 +41,15 @@ export async function execute(interaction: ChatInputCommandInteraction<'cached'>
   const flags = visibilityFlags(interaction);
   await interaction.deferReply({ flags });
 
-  if (interaction.user.id !== interaction.guild.ownerId) {
+  const sub = interaction.options.getSubcommand(true);
+  const independentReview = ['status', 'unquarantine'].includes(sub) && await isTrustedSupremeAuthority(interaction.guild, interaction.user.id);
+  if (interaction.user.id !== interaction.guild.ownerId && !independentReview) {
     await interaction.editReply(withVisibility(
       errorPayload('Only the Server Owner (Founder) may control Opus Security Integrity (OSI).'),
       flags
     ) as Parameters<typeof interaction.editReply>[0]);
     return;
   }
-
-  const sub = interaction.options.getSubcommand(true);
 
   if (sub === 'status') {
     const mode = osiMode();
@@ -137,7 +137,7 @@ export async function execute(interaction: ChatInputCommandInteraction<'cached'>
     await interaction.editReply(withVisibility(
       successPayload(
         `Released quarantine \`#${active.id}\` for <@${user.id}>. Restored **${res.restored.length}** role(s)` +
-        (res.missing.length ? ` (${res.missing.length} unavailable/higher role(s) skipped).` : '.'),
+        `. Email reconciliation: \`${res.emailRecovery}\`.`,
         'OSI quarantine released'
       ),
       flags

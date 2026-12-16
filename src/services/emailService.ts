@@ -1,7 +1,7 @@
 import { escapeMarkdown } from 'discord.js';
 import type { Guild, GuildMember } from 'discord.js';
 import { COLORS } from '../constants.js';
-import { config, getCloudflareEmailConfig } from '../config.js';
+import { config, getCloudflareEmailConfig, hasSupremeAuthority } from '../config.js';
 import {
   createEmailAccount,
   deleteEmailAccount,
@@ -146,7 +146,7 @@ export function maskEmailAddress(email: string | null | undefined): string | nul
  */
 export function isEmailManager(member: GuildMember | null | undefined, guild: { ownerId: string }): boolean {
   if (!member) return false;
-  if (member.id === guild.ownerId) return true;
+  if (member.id === guild.ownerId || hasSupremeAuthority(member, config.guildId)) return true;
   const branches = config.roleBranches;
   if (!branches) return false;
   const managerRoleIds = [
@@ -159,7 +159,7 @@ export function isEmailManager(member: GuildMember | null | undefined, guild: { 
 
 export function isEligibleTeamMember(member: GuildMember | null | undefined, guild: { ownerId: string }): boolean {
   if (!member || member.user?.bot) return false;
-  if (member.id === guild.ownerId) return true;
+  if (member.id === guild.ownerId || hasSupremeAuthority(member, config.guildId)) return true;
   const branches = config.roleBranches;
   if (!branches) return false;
   const eligibleIds = [
@@ -1075,6 +1075,10 @@ async function applyUnsuspendUnlocked(
     };
   }
 
+  if (account.suspended_by_review === 1 && isMemberUnderAuthorityReview(guild.id, account.user_id)) {
+    return { ok: false, error: 'Authority Integrity review is still active.' };
+  }
+
   const restoreStatus: EmailLifecycleStatus =
     account.pre_suspend_status ??
     (account.verified_at && account.destination_email
@@ -1254,14 +1258,16 @@ export async function syncMemberEmailOnRoleUpdate(member: GuildMember): Promise<
           reason: 'Temporarily suspended pending Authority Integrity investigation',
           byReview: true,
         });
-        return res.ok ? 'suspended' : 'unchanged';
+        if (!res.ok) throw new Error(res.error);
+        return 'suspended';
       }
 
       const res = await applyRevokeUnlocked(member.guild, account, {
         actorId: 'system',
         reason: 'Demoted off Staff and Development teams; rule and record removed permanently',
       });
-      return res.ok ? 'revoked' : 'unchanged';
+      if (!res.ok) throw new Error(res.error);
+      return 'revoked';
     }
 
     if (account.status === 'SUSPENDED' && account.suspended_by_review === 1 && !underReview) {
@@ -1270,11 +1276,28 @@ export async function syncMemberEmailOnRoleUpdate(member: GuildMember): Promise<
         targetMember: member,
         reason: 'Authority Integrity review resolved and team eligibility restored',
       });
-      return res.ok ? 'unsuspended' : 'unchanged';
+      if (!res.ok) throw new Error(res.error);
+      return 'unsuspended';
     }
 
     return 'unchanged';
   });
+}
+
+export async function reconcileReviewSuspendedEmails(guild: Guild): Promise<number> {
+  if (guild.id !== config.guildId) return 0;
+  let recovered = 0;
+  for (const account of listEmailAccounts(guild.id)) {
+    if (account.status !== 'SUSPENDED' || account.suspended_by_review !== 1 || isMemberUnderAuthorityReview(guild.id, account.user_id)) continue;
+    try {
+      const member = await guild.members.fetch({ user: account.user_id, force: true, cache: true });
+      if (!member || !isEligibleTeamMember(member, guild)) continue;
+      if (await syncMemberEmailOnRoleUpdate(member) === 'unsuspended') recovered++;
+    } catch (error) {
+      console.warn('[email] Review suspension recovery deferred:', account.user_id, error instanceof Error ? error.message : String(error));
+    }
+  }
+  return recovered;
 }
 
 export async function handleMemberLeaveEmail(member: GuildMember | { guild: Guild; id: string }): Promise<'unchanged' | 'suspended' | 'revoked'> {

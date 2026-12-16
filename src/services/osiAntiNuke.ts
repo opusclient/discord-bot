@@ -9,7 +9,9 @@ import {
   DANGEROUS_ROLE_PERMISSION_NAMES,
   fetchAuditActor,
   getDangerousPermissionNames,
-  isOsiExemptExecutor,
+  isOsiExemptActor,
+  isRoleAboveBotExecutor,
+  isTrustedSupremeAuthority,
   isTrustedBotId,
   osiMode,
   protectedRoleIds,
@@ -145,7 +147,7 @@ function buildQuarantineComponents(record: QuarantineRecord): Array<ActionRowBui
     new ActionRowBuilder<ButtonBuilder>().addComponents(
       new ButtonBuilder()
         .setCustomId(`osi:unquarantine:${record.id}`)
-        .setLabel('Unquarantine (Founder)')
+        .setLabel('Review & Release')
         .setStyle(ButtonStyle.Secondary),
       new ButtonBuilder()
         .setCustomId(`osi:ban:${record.id}`)
@@ -211,7 +213,7 @@ export async function quarantineExecutor(
     severity?: number;
   }
 ): Promise<QuarantineRecord | null> {
-  if (!executorId || isOsiExemptExecutor(guild, executorId, guild.client?.user?.id)) return null;
+  if (!executorId || await isOsiExemptActor(guild, executorId, guild.client?.user?.id)) return null;
   const mode = osiMode();
   if (mode === 'off') return null;
 
@@ -476,7 +478,26 @@ export async function handleAuditLogSecurity(entry: GuildAuditLogsEntry, guild: 
   }
 
   const executorId = entry.executorId ?? null;
-  if (!executorId || isOsiExemptExecutor(guild, executorId, client.user?.id)) return;
+  if (!executorId) return;
+  if (await isOsiExemptActor(guild, executorId, client.user?.id)) {
+    if (executorId !== client.user?.id && entry.action === AuditLogEvent.MemberRoleUpdate && entry.targetId) {
+      const addedIds = (entry.changes ?? [])
+        .filter(change => change.key === '$add')
+        .flatMap(change => (Array.isArray(change.new) ? change.new : []).map((r: { id?: string }) => String(r.id ?? '')));
+      const removedIds = (entry.changes ?? [])
+        .filter(change => change.key === '$remove')
+        .flatMap(change => (Array.isArray(change.new) ? change.new : []).map((r: { id?: string }) => String(r.id ?? '')));
+      const supremeRoleId = getGuildConfig(guild.id).supremeAuthorityRoleId;
+      const shouldRecord = executorId !== guild.ownerId && (
+        (supremeRoleId && ![...addedIds, ...removedIds].includes(supremeRoleId) && await isTrustedSupremeAuthority(guild, executorId))
+        || (!supremeRoleId && await isRoleAboveBotExecutor(guild, executorId))
+      );
+      if (shouldRecord) {
+        recordOsiEvent({ guildId: guild.id, category: 'authority', bucket: 'memberRoleUpdate', actorId: executorId, targetId: entry.targetId, severity: 2, actionTaken: 'supreme_role_change_recorded', details: { auditId: entry.id, addedIds, removedIds } });
+      }
+    }
+    return;
+  }
 
   if (entry.action === AuditLogEvent.BotAdd && entry.targetId) {
     if (isTrustedBotId(guild, entry.targetId)) return;
@@ -554,6 +575,12 @@ export async function handleAuditLogSecurity(entry: GuildAuditLogsEntry, guild: 
     const addedIds = (entry.changes ?? [])
       .filter(change => change.key === '$add')
       .flatMap(change => (Array.isArray(change.new) ? change.new : []).map((r: { id?: string }) => String(r.id ?? '')));
+    const supremeRoleId = getGuildConfig(guild.id).supremeAuthorityRoleId;
+    const removedIds = (entry.changes ?? []).filter(change => change.key === '$remove').flatMap(change => (Array.isArray(change.new) ? change.new : []).map((r: { id?: string }) => String(r.id ?? '')));
+    if (supremeRoleId && ![...addedIds, ...removedIds].includes(supremeRoleId) && await isTrustedSupremeAuthority(guild, executorId)) {
+      recordOsiEvent({ guildId: guild.id, category: 'authority', bucket: 'memberRoleUpdate', actorId: executorId, targetId: entry.targetId, severity: 2, actionTaken: 'supreme_role_change_recorded', details: { auditId: entry.id, addedIds, removedIds } });
+      return;
+    }
     const sensitive = protectedRoleIds(guild.id);
     const riskyAdded = addedIds.filter(id => {
       if (sensitive.has(id)) return true;
@@ -592,7 +619,7 @@ export async function handleBotJoinSecurity(member: GuildMember, client: Client)
   if (osiMode() === 'off' || isTrustedBotId(member.guild, member.id)) return false;
 
   const audit = await fetchAuditActor(member.guild, AuditLogEvent.BotAdd, member.id, { windowMs: 20000 });
-  if (audit.actorId && isOsiExemptExecutor(member.guild, audit.actorId, client.user?.id)) {
+  if (audit.actorId && await isOsiExemptActor(member.guild, audit.actorId, client.user?.id)) {
     return false;
   }
   const outcome = await banUnapprovedBot(member.guild, member.id, audit.actorId);
@@ -628,56 +655,100 @@ export async function handleBotJoinSecurity(member: GuildMember, client: Client)
   return outcome === 'banned';
 }
 
+type QuarantineReleaseResult = { ok: true; restored: string[]; missing: string[]; record: QuarantineRecord; emailRecovery: string } | { ok: false; error: string };
+
+function finalizeQuarantine(record: QuarantineRecord, actorId: string, reason: string, status: 'released' | 'banned', roles: string[] | null): QuarantineRecord {
+  const incident = record.incident_id === null ? null : store.get(record.incident_id);
+  if (record.incident_id !== null && (!incident || incident.guild_id !== record.guild_id || incident.target_id !== record.user_id)) {
+    throw new Error('Quarantine incident linkage is invalid. Manual review required.');
+  }
+  const now = Date.now();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const result = db.prepare("UPDATE osi_quarantines SET status=?, resolved_by=?, resolution_note=?, resolved_at=?, updated_at=? WHERE id=? AND status='active'")
+      .run(status, actorId, reason, now, now, record.id);
+    if (result.changes !== 1) throw new Error('Quarantine changed concurrently.');
+    if (incident) {
+      const resolved = db.prepare('UPDATE authority_incidents SET status=?, decision_actor_id=?, decision_at=?, restoration_actor_id=?, restoration_at=?, last_error=NULL, updated_at=? WHERE id=? AND status=?')
+        .run(status === 'released' ? 'quarantine_released' : 'quarantine_banned', actorId, now, status === 'released' ? actorId : null, status === 'released' ? now : null, now, incident.id, incident.status);
+      if (resolved.changes !== 1) throw new Error('Linked authority incident changed concurrently.');
+      store.appendJournal(record.guild_id, incident.id, status === 'released' ? 'quarantine_release_verified' : 'quarantine_ban_verified', actorId, { quarantineId: record.id, previousStatus: incident.status, reason, roles }, now);
+    }
+    if (roles !== null) {
+      db.prepare('INSERT INTO authority_member_snapshots(guild_id,member_id,roles_json,updated_at) VALUES (?,?,?,?) ON CONFLICT(guild_id,member_id) DO UPDATE SET roles_json=excluded.roles_json,updated_at=excluded.updated_at')
+        .run(record.guild_id, record.user_id, JSON.stringify(roles), now);
+    }
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+  return getQuarantineById(record.id)!;
+}
+
 export async function releaseQuarantine(
   guild: Guild,
   quarantineId: number,
   actorId: string,
   reason = 'Released by Founder'
-): Promise<{ ok: true; restored: string[]; missing: string[]; record: QuarantineRecord } | { ok: false; error: string }> {
-  if (actorId !== guild.ownerId) {
-    return { ok: false, error: 'Only the Server Owner (Founder) may release an OSI quarantine.' };
+): Promise<QuarantineReleaseResult> {
+  if (actorId !== guild.ownerId && !await isTrustedSupremeAuthority(guild, actorId)) {
+    return { ok: false, error: 'Only the Server Owner (Founder) or an independent Supreme Authority reviewer may release an OSI quarantine.' };
   }
-  const record = getQuarantineById(quarantineId);
-  if (!record || record.guild_id !== guild.id) return { ok: false, error: 'Quarantine record not found.' };
-  if (record.status !== 'active') return { ok: false, error: `Quarantine #${quarantineId} is already \`${record.status}\`.` };
-
-  const strippedIds = JSON.parse(record.stripped_roles_json) as string[];
-  const member = await guild.members.fetch({ user: record.user_id, force: true, cache: true }).catch(() => null);
-  const restored: string[] = [];
-  const missing: string[] = [];
-
-  if (member && strippedIds.length > 0) {
-    const bot = guild.members.me ?? await guild.members.fetchMe().catch(() => null);
-    const botHighest = bot?.roles?.highest?.position ?? 0;
-    const toAdd: string[] = [];
-    for (const id of strippedIds) {
-      const role = guild.roles.cache.get(id) ?? await guild.roles.fetch(id).catch(() => null);
-      if (role && !role.managed && role.position < botHighest) {
-        toAdd.push(id);
-        restored.push(id);
-      } else {
-        missing.push(id);
-      }
+  const initial = getQuarantineById(quarantineId);
+  if (!initial || initial.guild_id !== guild.id) return { ok: false, error: 'Quarantine record not found.' };
+  if (initial.user_id === actorId && actorId !== guild.ownerId) return { ok: false, error: 'Supreme Authority cannot release its own quarantine.' };
+  return withActorLock(guild.id, initial.user_id, async () => {
+    const record = getQuarantineById(quarantineId);
+    if (!record || record.status !== 'active') return { ok: false, error: 'Quarantine is no longer active.' };
+    const linked = record.incident_id === null ? null : store.get(record.incident_id);
+    if (record.incident_id !== null && (!linked || linked.guild_id !== guild.id || linked.target_id !== record.user_id)) {
+      return { ok: false, error: 'Quarantine incident linkage is invalid. Manual review required.' };
     }
+    const member = await guild.members.fetch({ user: record.user_id, force: true, cache: true }).catch(() => null);
+    if (!member) return { ok: false, error: 'Quarantined member is unavailable; no state was resolved.' };
+    const bot = guild.members.me ?? await guild.members.fetchMe().catch(() => null);
+    if (!bot) return { ok: false, error: 'Bot member is unavailable; no state was resolved.' };
+    const strippedIds = cleanRoleIds(JSON.parse(record.stripped_roles_json) as string[]);
+    const missing: string[] = [];
+    const toAdd: string[] = [];
+    const supremeRoleId = getGuildConfig(guild.id).supremeAuthorityRoleId;
+    for (const id of strippedIds) {
+      if (member.roles.cache.has(id)) continue;
+      const role = guild.roles.cache.get(id) ?? await guild.roles.fetch(id).catch(() => null);
+      if (!role || role.managed || role.position >= bot.roles.highest.position || id === supremeRoleId) missing.push(id);
+      else toAdd.push(id);
+    }
+    if (missing.length) return { ok: false, error: 'Cannot verify restoration of all stripped roles; quarantine remains active: ' + missing.join(', ') };
+    let verified: GuildMember;
+    let updated: QuarantineRecord;
     const releaseInternal = beginInternalMemberOp(guild.id, record.user_id);
     try {
-      const next = [...new Set([...[...member.roles.cache.keys()].filter(id => id !== guild.id), ...toAdd])];
-      await member.roles.set(next, `OSI Unquarantine #${record.id} by ${actorId}: ${reason}`.slice(0, 480));
-      const cleanSnap = cleanRoleIds(next.filter(id => !member.roles.cache.get(id)?.managed));
-      db.prepare(
-        'INSERT INTO authority_member_snapshots(guild_id,member_id,roles_json,updated_at) VALUES (?,?,?,?) ON CONFLICT(guild_id,member_id) DO UPDATE SET roles_json=excluded.roles_json,updated_at=excluded.updated_at'
-      ).run(guild.id, record.user_id, JSON.stringify(cleanSnap), Date.now());
+      for (const id of toAdd) {
+        await member.roles.add(id, `OSI Unquarantine #${record.id} by ${actorId}: ${reason}`.slice(0, 480));
+      }
+      verified = await guild.members.fetch({ user: record.user_id, force: true, cache: true });
+      if (!verified || strippedIds.some(id => !verified.roles.cache.has(id))) {
+        throw new Error('Discord did not confirm restoration of all stripped roles.');
+      }
+      const snapshot = cleanRoleIds([...verified.roles.cache.keys()].filter(id => id !== guild.id && !verified.roles.cache.get(id)?.managed));
+      updated = finalizeQuarantine(record, actorId, reason, 'released', snapshot);
+    } catch (error) {
+      console.error('[OSI] Quarantine release failed:', record.id, error instanceof Error ? error.message : String(error));
+      return { ok: false, error: 'Release could not be verified. Quarantine remains active.' };
     } finally {
       releaseInternal();
     }
-  }
-
-  const now = Date.now();
-  db.prepare(
-    "UPDATE osi_quarantines SET status='released', resolved_by=?, resolution_note=?, resolved_at=?, updated_at=? WHERE id=? AND status='active'"
-  ).run(actorId, reason, now, now, record.id);
-  const updated = getQuarantineById(record.id)!;
-  return { ok: true, restored, missing, record: updated };
+    let emailRecovery = 'unchanged';
+    try {
+      const { syncMemberEmailOnRoleUpdate } = await import('./emailService.js');
+      emailRecovery = await syncMemberEmailOnRoleUpdate(verified);
+    } catch (error) {
+      emailRecovery = 'retry_pending';
+      console.error('[OSI] Email recovery after quarantine release failed:', record.id, error instanceof Error ? error.message : String(error));
+    }
+    return { ok: true, restored: strippedIds, missing: [], record: updated, emailRecovery };
+  });
 }
 
 export async function banQuarantinedActor(
@@ -689,21 +760,24 @@ export async function banQuarantinedActor(
   if (actorId !== guild.ownerId) {
     return { ok: false, error: 'Only the Server Owner (Founder) may permanently ban a quarantined actor.' };
   }
-  const record = getQuarantineById(quarantineId);
-  if (!record || record.guild_id !== guild.id) return { ok: false, error: 'Quarantine record not found.' };
-  if (record.status === 'banned') return { ok: false, error: `Quarantine #${quarantineId} is already banned.` };
-
-  const member = await guild.members.fetch({ user: record.user_id, force: true, cache: true }).catch(() => null);
-  const me = guild.members.me ?? await guild.members.fetchMe().catch(() => null);
-  if (member && (member.roles?.highest?.position ?? 0) >= (me?.roles?.highest?.position ?? 0)) {
-    return { ok: false, error: 'Target member holds a role at or above Opus System in Discord hierarchy.' };
-  }
-  await guild.members.ban(record.user_id, { reason: `OSI Anti-Nuke #${record.id} by Founder: ${reason}`.slice(0, 480) });
-  const now = Date.now();
-  db.prepare(
-    "UPDATE osi_quarantines SET status='banned', resolved_by=?, resolution_note=?, resolved_at=?, updated_at=? WHERE id=?"
-  ).run(actorId, reason, now, now, record.id);
-  return { ok: true, record: getQuarantineById(record.id)! };
+  const initial = getQuarantineById(quarantineId);
+  if (!initial || initial.guild_id !== guild.id) return { ok: false, error: 'Quarantine record not found.' };
+  return withActorLock(guild.id, initial.user_id, async () => {
+    const record = getQuarantineById(quarantineId);
+    if (!record || record.status !== 'active') return { ok: false, error: 'Quarantine is no longer active.' };
+    const member = await guild.members.fetch({ user: record.user_id, force: true, cache: true }).catch(() => null);
+    const me = guild.members.me ?? await guild.members.fetchMe().catch(() => null);
+    if (member && (member.roles?.highest?.position ?? 0) >= (me?.roles?.highest?.position ?? 0)) {
+      return { ok: false, error: 'Target member holds a role at or above Opus System in Discord hierarchy.' };
+    }
+    try {
+      await guild.members.ban(record.user_id, { reason: `OSI Anti-Nuke #${record.id} by Founder: ${reason}`.slice(0, 480) });
+      return { ok: true, record: finalizeQuarantine(record, actorId, reason, 'banned', null) };
+    } catch (error) {
+      console.error('[OSI] Quarantine ban resolution failed:', record.id, error instanceof Error ? error.message : String(error));
+      return { ok: false, error: 'Ban resolution could not be verified. Manual review required.' };
+    }
+  });
 }
 
 export async function handleOsiButtonInteraction(interaction: ButtonInteraction<'cached'>): Promise<boolean> {
@@ -716,8 +790,8 @@ export async function handleOsiButtonInteraction(interaction: ButtonInteraction<
   const [, action, rawId] = interaction.customId.split(':');
   const id = Number(rawId);
   if (!Number.isSafeInteger(id) || id <= 0) return false;
-  if (interaction.user.id !== interaction.guild.ownerId) {
-    await interaction.reply({ content: 'Only the Server Owner (Founder) may perform OSI quarantine actions.', flags: MessageFlags.Ephemeral });
+  if (interaction.user.id !== interaction.guild.ownerId && (action !== 'unquarantine' || !await isTrustedSupremeAuthority(interaction.guild, interaction.user.id))) {
+    await interaction.reply({ content: 'Only the Server Owner (Founder) or an authorized independent Supreme Authority reviewer may release a quarantine.', flags: MessageFlags.Ephemeral });
     return true;
   }
 
@@ -733,7 +807,7 @@ export async function handleOsiButtonInteraction(interaction: ButtonInteraction<
     }
     await interaction.editReply(
       `OSI #${id}: Released <@${res.record.user_id}>. Restored ${res.restored.length} role(s)` +
-      (res.missing.length ? `; skipped ${res.missing.length} unavailable/higher role(s).` : '.')
+      `. Email reconciliation: ${res.emailRecovery}.`
     );
     return true;
   }

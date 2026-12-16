@@ -1,4 +1,4 @@
-import { getGuildConfig } from '../config.js';
+import { getGuildConfig, hasSupremeAuthority } from '../config.js';
 import type { GuildMember, Role } from 'discord.js';
 
 export function isDevelopmentAccessRole(role: Role | null | undefined, guildId?: string | null): boolean {
@@ -10,7 +10,7 @@ export function isDevelopmentAccessRole(role: Role | null | undefined, guildId?:
 }
 
 export function canManageDevelopmentAccess(interaction: { user: { id: string }; guildId?: string | null; guild: { id?: string; ownerId: string }; member?: GuildMember | null }): boolean {
-  if (interaction.user.id === interaction.guild.ownerId) return true;
+  if (interaction.user.id === interaction.guild.ownerId || hasSupremeAuthority(interaction.member, interaction.guildId ?? interaction.guild.id)) return true;
   const cfg = getGuildConfig(interaction.guildId ?? interaction.guild?.id);
   return Boolean(interaction.member?.roles?.cache?.has?.(cfg.roleBranches?.manager));
 }

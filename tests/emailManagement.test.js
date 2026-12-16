@@ -25,6 +25,7 @@ const {
   maskEmailAddress,
   setCloudflareEmailClientForTests,
   syncMemberEmailOnRoleUpdate,
+  reconcileReviewSuspendedEmails,
 } = await import('../src/services/emailService.js');
 const {
   EMAIL_INPUT_ID,
@@ -576,8 +577,8 @@ test('demote off team deletes rule and record permanently, while OAI investigati
   // Resolve OAI incident & restore role -> automatically re-activates
   db.prepare("UPDATE authority_incidents SET status = 'restored' WHERE id = ?").run(incident.id);
   member.roles.cache.set(modRole, { id: modRole, name: 'Mod' });
-  const unsuspendOutcome = await syncMemberEmailOnRoleUpdate(member);
-  assert.equal(unsuspendOutcome, 'unsuspended');
+  const recovered = await reconcileReviewSuspendedEmails(h.guild);
+  assert.equal(recovered, 1);
   assert.equal(getEmailAccountByUser(guildId, staffUserId).status, 'ACTIVE');
   assert.equal(mockCf.rules.get(ruleId).enabled, true);
 

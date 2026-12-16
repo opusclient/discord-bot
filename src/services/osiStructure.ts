@@ -10,7 +10,7 @@ import {
   fetchAuditActor,
   getDangerousPermissionNames,
   isInternalChannelOp,
-  isOsiExemptExecutor,
+  isOsiExemptActor,
   osiMode,
   recordOsiEvent,
   safeOsiText,
@@ -263,7 +263,7 @@ export async function handleOsiChannelCreate(channel: GuildBasedChannel): Promis
   if (!isPersistentSnapshotCandidate(channel.guild.id, channel)) return;
 
   const audit = await fetchAuditActor(channel.guild, AuditLogEvent.ChannelCreate, channel.id, { windowMs: 15000 });
-  if (isOsiExemptExecutor(channel.guild, audit.actorId, channel.guild.client?.user?.id)) {
+  if (await isOsiExemptActor(channel.guild, audit.actorId, channel.guild.client?.user?.id)) {
     saveChannelSnapshot(channel, channel.guild.id);
   }
 }
@@ -286,7 +286,7 @@ export async function handleOsiChannelDelete(
         : null
     );
     const audit = await fetchAuditActor(guild, AuditLogEvent.ChannelDelete, channel.id, { windowMs: 15000 });
-    if (isOsiExemptExecutor(guild, audit.actorId, client.user?.id)) {
+    if (await isOsiExemptActor(guild, audit.actorId, client.user?.id)) {
       markChannelSnapshotDeleted(guild.id, channel.id);
       return true;
     }
@@ -385,7 +385,7 @@ export async function handleOsiChannelUpdate(
     audit = await fetchAuditActor(channel.guild, AuditLogEvent.ChannelOverwriteDelete, channel.id, { windowMs: 12000 });
   }
 
-  if (isOsiExemptExecutor(channel.guild, audit.actorId, client.user?.id)) {
+  if (await isOsiExemptActor(channel.guild, audit.actorId, client.user?.id)) {
     saveChannelSnapshot(channel, channel.guild.id);
     return false;
   }
@@ -565,7 +565,7 @@ export async function initializeOsiStructure(guild: Guild, client: Client) {
     const audit = await guild.fetchAuditLogs({ type: AuditLogEvent.ChannelDelete, limit: 30 }).catch(() => null);
     for (const row of missingRows) {
       const deletedEntry = [...(audit?.entries?.values?.() ?? [])].find(e => e.targetId === row.channel_id);
-      if (deletedEntry && isOsiExemptExecutor(guild, deletedEntry.executorId, client.user?.id)) {
+      if (deletedEntry && await isOsiExemptActor(guild, deletedEntry.executorId, client.user?.id)) {
         markChannelSnapshotDeleted(guild.id, row.channel_id);
         continue;
       }
