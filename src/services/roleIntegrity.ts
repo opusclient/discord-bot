@@ -101,7 +101,7 @@ function roleSnapshot(guildId: string, roleId: string): RoleDefinition | null {
   return row ? JSON.parse(String(row.definition_json)) : null;
 }
 
-function saveRoleSnapshot(role: Role): void {
+export function saveRoleSnapshot(role: Role): void {
   db.prepare(
     'INSERT INTO authority_role_snapshots(guild_id,role_id,definition_json,updated_at) VALUES (?,?,?,?) ON CONFLICT(guild_id,role_id) DO UPDATE SET definition_json=excluded.definition_json,updated_at=excluded.updated_at'
   ).run(role.guild.id, role.id, JSON.stringify(serializeRoleDefinition(role)), Date.now());

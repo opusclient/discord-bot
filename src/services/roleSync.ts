@@ -1,6 +1,6 @@
 import { AuditLogEvent, PermissionsBitField, escapeMarkdown } from 'discord.js';
-import type { ChatInputCommandInteraction, Client, Collection, Guild, GuildMember } from 'discord.js';
-import { configuredGuildIds, getGuildConfig, isConfiguredGuildId } from '../config.js';
+import type { ChatInputCommandInteraction, Client, Collection, Guild, GuildMember, Role } from 'discord.js';
+import { config, configuredGuildIds, getGuildConfig, isConfiguredGuildId } from '../config.js';
 import type { GuildConfig } from '../config.js';
 import { COLORS } from '../constants.js';
 import { getRoleSyncState, listRoleSyncStates, upsertRoleSyncState } from '../db.js';
@@ -9,7 +9,8 @@ import { isAdministrator, isBotController } from '../utils/permissions.js';
 import { visibilityFlags } from '../utils/visibility.js';
 import { sendModLog } from './log.js';
 import { resolveWaitingRoomNoticeIfReady } from './onboarding.js';
-import { isMemberUnderAuthorityReview, withAuthorizedRoleMutation } from './roleIntegrity.js';
+import { beginInternalRoleOp, isInternalRoleOp } from './osiCore.js';
+import { isMemberUnderAuthorityReview, saveRoleSnapshot, withAuthorizedRoleMutation } from './roleIntegrity.js';
 import { isManagerPlus } from './teamManagement.js';
 import { announceTeamUpdate, extractPersonnelRoleIds } from './teamUpdates.js';
 import type { TeamUpdateMode } from './teamUpdates.js';
@@ -46,6 +47,78 @@ export type RoleSyncBatchResult = {
 };
 
 export type RoleSyncDirection = 'auto' | 'hq_to_main' | 'main_to_hq';
+export type RoleSyncScope = 'all' | 'members' | 'definitions' | 'order';
+
+export type RoleOrderChange = {
+  roleId: string;
+  name: string;
+  from: number;
+  to: number;
+};
+
+export type RoleOrderSyncResult = {
+  sourceGuildId: string;
+  targetGuildId: string;
+  status: 'updated' | 'unchanged' | 'blocked' | 'ignored' | 'error';
+  changes: RoleOrderChange[];
+  blocked: string[];
+  missing: string[];
+  verified?: boolean;
+  error?: string;
+};
+
+export type RoleDefinitionChange = {
+  roleId: string;
+  name: string;
+  fields: string[];
+};
+
+export type RolePermissionDiff = {
+  roleId: string;
+  name: string;
+  sourcePermissions: string;
+  targetPermissions: string;
+};
+
+export type RoleDefinitionSyncResult = {
+  sourceGuildId: string;
+  targetGuildId: string;
+  status: 'updated' | 'unchanged' | 'blocked' | 'ignored' | 'error';
+  changes: RoleDefinitionChange[];
+  permissionDiffs: RolePermissionDiff[];
+  blocked: string[];
+  missing: string[];
+  error?: string;
+};
+
+export type RoleStructureSyncResult = {
+  sourceGuildId: string;
+  targetGuildId: string;
+  definitions: RoleDefinitionSyncResult | null;
+  order: RoleOrderSyncResult | null;
+};
+
+export type RoleColorTriple = {
+  primaryColor: number;
+  secondaryColor: number | null;
+  tertiaryColor: number | null;
+};
+
+export type RoleLikeForSync = {
+  id: string;
+  name: string;
+  position: number;
+  managed?: boolean;
+  hoist?: boolean;
+  mentionable?: boolean;
+  color?: number;
+  colors?: {
+    primaryColor?: number;
+    secondaryColor?: number | null;
+    tertiaryColor?: number | null;
+  } | null;
+  permissions?: { bitfield?: bigint | number | string } | null;
+};
 
 type CanonicalRoleEntry = {
   key: string;
@@ -62,8 +135,17 @@ type BidirectionalPair = {
 };
 
 const ECHO_SUPPRESS_TTL_MS = 15_000;
+const ROLE_DEF_DEBOUNCE_MS = 800;
+const ROLE_ORDER_DEBOUNCE_MS = 1_500;
+const ROLE_SYNC_MONITOR_INTERVAL_MS = 15 * 60_000;
 const syncLocks = new Map<string, Promise<unknown>>();
 const recentSyncWrites = new Map<string, { keysJson: string; expiresAt: number }>();
+const recentRoleDefWrites = new Map<string, { signature: string; expiresAt: number }>();
+const recentRoleOrderWrites = new Map<string, { expiresAt: number }>();
+const pendingRoleDefTimers = new Map<string, NodeJS.Timeout>();
+const pendingRoleOrderTimers = new Map<string, NodeJS.Timeout>();
+let roleSyncMonitorInterval: NodeJS.Timeout | null = null;
+let roleSyncMonitorRunning = false;
 
 function withSyncLock<T>(lockScopeId: string, userId: string, task: () => Promise<T>): Promise<T> {
   const key = `${lockScopeId}:${userId}`;
@@ -143,7 +225,8 @@ export function getBidirectionalPairs(guildId?: string | null): BidirectionalPai
     const primaryGuildId =
       lowCfg.roleSync?.primaryGuildId ||
       highCfg.roleSync?.primaryGuildId ||
-      '1579372027435814962';
+      config.guildId ||
+      lowGuildId;
 
     pairs.push({
       pairKey,
@@ -155,6 +238,842 @@ export function getBidirectionalPairs(guildId?: string | null): BidirectionalPai
     });
   }
   return pairs;
+}
+
+function buildPositionPairs(guildAId: string, guildBId: string): CanonicalRoleEntry[] {
+  const [lowGuildId, highGuildId] = [guildAId, guildBId].sort();
+  const entries = buildCanonicalEntries(lowGuildId, highGuildId);
+  const lowCfg = getGuildConfig(lowGuildId);
+  const highCfg = getGuildConfig(highGuildId);
+  if (
+    /^\d{17,20}$/.test(lowCfg.muteRoleId) &&
+    /^\d{17,20}$/.test(highCfg.muteRoleId) &&
+    !entries.some((e) => e.lowRoleId === lowCfg.muteRoleId || e.highRoleId === highCfg.muteRoleId)
+  ) {
+    entries.push({
+      key: `${lowCfg.muteRoleId}:${highCfg.muteRoleId}`,
+      lowRoleId: lowCfg.muteRoleId,
+      highRoleId: highCfg.muteRoleId,
+    });
+  }
+  return entries;
+}
+
+function resolveForceWinner(
+  direction: RoleSyncDirection,
+  guildAId: string,
+  guildBId: string,
+  pair: BidirectionalPair,
+): 'A' | 'B' | null {
+  if (direction === 'auto') return null;
+  const mainId = configuredGuildIds().includes(config.guildId) ? config.guildId : pair.primaryGuildId;
+  if (direction === 'main_to_hq') {
+    if (guildAId === mainId) return 'A';
+    if (guildBId === mainId) return 'B';
+    return pair.primaryGuildId === guildAId ? 'A' : 'B';
+  }
+  if (direction === 'hq_to_main') {
+    if (guildAId === mainId) return 'B';
+    if (guildBId === mainId) return 'A';
+    return pair.primaryGuildId === guildAId ? 'B' : 'A';
+  }
+  return null;
+}
+
+function roleColorsOf(role: RoleLikeForSync): RoleColorTriple {
+  const primaryColor = Number(role.colors?.primaryColor ?? role.color ?? 0);
+  const secondaryColor = role.colors?.secondaryColor === undefined ? null : role.colors.secondaryColor;
+  const tertiaryColor = role.colors?.tertiaryColor === undefined ? null : role.colors.tertiaryColor;
+  return {
+    primaryColor: Number.isFinite(primaryColor) ? primaryColor : 0,
+    secondaryColor: secondaryColor === null ? null : Number(secondaryColor),
+    tertiaryColor: tertiaryColor === null ? null : Number(tertiaryColor),
+  };
+}
+
+function rolePermBitfieldOf(role: RoleLikeForSync): string {
+  const raw = role.permissions?.bitfield;
+  if (raw === undefined || raw === null) return '0';
+  return BigInt(raw).toString();
+}
+
+function guildSupportsEnhancedColors(guild: { features?: readonly string[] | null }): boolean {
+  return Boolean(guild.features?.includes?.('ENHANCED_ROLE_COLORS'));
+}
+
+function roleDefSignature(
+  role: RoleLikeForSync,
+  { includeEnhancedColors = true, includePermissions = false }: { includeEnhancedColors?: boolean; includePermissions?: boolean } = {},
+): string {
+  const colors = roleColorsOf(role);
+  return JSON.stringify({
+    name: role.name,
+    primaryColor: colors.primaryColor,
+    secondaryColor: includeEnhancedColors ? colors.secondaryColor : null,
+    tertiaryColor: includeEnhancedColors ? colors.tertiaryColor : null,
+    hoist: Boolean(role.hoist),
+    mentionable: Boolean(role.mentionable),
+    ...(includePermissions ? { permissions: rolePermBitfieldOf(role) } : {}),
+  });
+}
+
+function markRecentRoleDefWrite(guildId: string, roleId: string, signature: string): void {
+  recentRoleDefWrites.set(`${guildId}:${roleId}`, {
+    signature,
+    expiresAt: Date.now() + ECHO_SUPPRESS_TTL_MS,
+  });
+}
+
+function consumeRecentRoleDefWrite(guildId: string, roleId: string, signature: string): boolean {
+  const key = `${guildId}:${roleId}`;
+  const entry = recentRoleDefWrites.get(key);
+  if (!entry) return false;
+  if (entry.expiresAt < Date.now()) {
+    recentRoleDefWrites.delete(key);
+    return false;
+  }
+  if (entry.signature === signature) {
+    recentRoleDefWrites.delete(key);
+    return true;
+  }
+  return false;
+}
+
+function markRecentRoleOrderWrite(guildId: string): void {
+  recentRoleOrderWrites.set(guildId, { expiresAt: Date.now() + ECHO_SUPPRESS_TTL_MS });
+}
+
+function isRecentRoleOrderWrite(guildId: string): boolean {
+  const entry = recentRoleOrderWrites.get(guildId);
+  if (!entry) return false;
+  if (entry.expiresAt < Date.now()) {
+    recentRoleOrderWrites.delete(guildId);
+    return false;
+  }
+  return true;
+}
+
+function trySaveRoleSnapshot(role: Role): void {
+  if (!role?.guild?.id || !role.permissions || typeof role.permissions.bitfield === 'undefined') return;
+  try {
+    saveRoleSnapshot(role);
+  } catch {
+    // Minimal mocks or uninitialized DB tables may not store role snapshots.
+  }
+}
+
+export function computeRoleDefinitionDiff(
+  sourceRole: RoleLikeForSync,
+  targetRole: RoleLikeForSync,
+  {
+    sourceSupportsEnhancedColors = false,
+    targetSupportsEnhancedColors = false,
+    syncPermissions = false,
+  }: { sourceSupportsEnhancedColors?: boolean; targetSupportsEnhancedColors?: boolean; syncPermissions?: boolean } = {},
+): {
+  patch: {
+    name?: string;
+    colors?: RoleColorTriple;
+    hoist?: boolean;
+    mentionable?: boolean;
+    permissions?: bigint;
+  };
+  fields: string[];
+  permissionDiff: RolePermissionDiff | null;
+} {
+  const patch: {
+    name?: string;
+    colors?: RoleColorTriple;
+    hoist?: boolean;
+    mentionable?: boolean;
+    permissions?: bigint;
+  } = {};
+  const fields: string[] = [];
+
+  if (sourceRole.name !== targetRole.name) {
+    patch.name = sourceRole.name;
+    fields.push('name');
+  }
+
+  const srcColors = roleColorsOf(sourceRole);
+  const dstColors = roleColorsOf(targetRole);
+  const desiredColors: RoleColorTriple = targetSupportsEnhancedColors
+    ? sourceSupportsEnhancedColors
+      ? srcColors
+      // Never wipe gradient/holographic styles on an enhanced guild when syncing from a non-boosted guild.
+      : {
+          primaryColor: srcColors.primaryColor,
+          secondaryColor: srcColors.primaryColor !== dstColors.primaryColor ? null : dstColors.secondaryColor,
+          tertiaryColor: srcColors.primaryColor !== dstColors.primaryColor ? null : dstColors.tertiaryColor,
+        }
+    : { primaryColor: srcColors.primaryColor, secondaryColor: null, tertiaryColor: null };
+  if (
+    desiredColors.primaryColor !== dstColors.primaryColor ||
+    desiredColors.secondaryColor !== dstColors.secondaryColor ||
+    desiredColors.tertiaryColor !== dstColors.tertiaryColor
+  ) {
+    patch.colors = desiredColors;
+    fields.push('colors');
+  }
+
+  if (sourceRole.hoist !== undefined && Boolean(sourceRole.hoist) !== Boolean(targetRole.hoist)) {
+    patch.hoist = Boolean(sourceRole.hoist);
+    fields.push('hoist');
+  }
+
+  if (sourceRole.mentionable !== undefined && Boolean(sourceRole.mentionable) !== Boolean(targetRole.mentionable)) {
+    patch.mentionable = Boolean(sourceRole.mentionable);
+    fields.push('mentionable');
+  }
+
+  const srcPerms = rolePermBitfieldOf(sourceRole);
+  const dstPerms = rolePermBitfieldOf(targetRole);
+  const permissionDiff: RolePermissionDiff | null = srcPerms !== dstPerms
+    ? {
+        roleId: targetRole.id,
+        name: targetRole.name,
+        sourcePermissions: srcPerms,
+        targetPermissions: dstPerms,
+      }
+    : null;
+  if (syncPermissions && permissionDiff) {
+    patch.permissions = BigInt(srcPerms);
+    fields.push('permissions');
+  }
+
+  return { patch, fields, permissionDiff };
+}
+
+/**
+ * Computes a slot-preserving role position plan for targetGuild matching sourceGuild's
+ * relative order across shared mapped roles. Guild-local roles, managed roles, @everyone,
+ * and roles at or above the bot's highest role remain locked in their existing slots.
+ */
+export function computeRolePositionPlan({
+  sourceRoles,
+  targetRoles,
+  pairs,
+  sourceGuildId,
+  targetGuildId,
+  targetBotHighestPos,
+}: {
+  sourceRoles: ReadonlyMap<string, RoleLikeForSync>;
+  targetRoles: ReadonlyMap<string, RoleLikeForSync>;
+  pairs: CanonicalRoleEntry[];
+  sourceGuildId: string;
+  targetGuildId: string;
+  targetBotHighestPos: number;
+}): {
+  changes: RoleOrderChange[];
+  fullAssignments: Array<{ role: string; position: number }>;
+  blocked: string[];
+  missing: string[];
+} {
+  const sourceIsLow = sourceGuildId < targetGuildId;
+  const blocked: string[] = [];
+  const missing: string[] = [];
+  const movable: Array<{ src: RoleLikeForSync; dst: RoleLikeForSync }> = [];
+
+  for (const entry of pairs) {
+    const srcId = sourceIsLow ? entry.lowRoleId : entry.highRoleId;
+    const dstId = sourceIsLow ? entry.highRoleId : entry.lowRoleId;
+    const src = sourceRoles.get(srcId);
+    const dst = targetRoles.get(dstId);
+    if (!src || !dst || src.id === sourceGuildId || dst.id === targetGuildId) {
+      if (!src || !dst) missing.push(dstId);
+      continue;
+    }
+    if (dst.managed) {
+      blocked.push(dst.id);
+      continue;
+    }
+    if (targetBotHighestPos > 0 && dst.position >= targetBotHighestPos) {
+      blocked.push(dst.id);
+      continue;
+    }
+    movable.push({ src, dst });
+  }
+
+  if (movable.length <= 1) {
+    return { changes: [], fullAssignments: [], blocked, missing };
+  }
+
+  const targetSlots = movable
+    .map((item) => item.dst)
+    .sort((a, b) => b.position - a.position || a.id.localeCompare(b.id))
+    .map((role) => role.position);
+
+  const desiredOrder = [...movable].sort(
+    (a, b) => b.src.position - a.src.position || a.src.id.localeCompare(b.src.id),
+  );
+
+  const fullAssignments: Array<{ role: string; position: number }> = [];
+  const changes: RoleOrderChange[] = [];
+
+  for (let i = 0; i < desiredOrder.length; i++) {
+    const role = desiredOrder[i].dst;
+    const nextPos = targetSlots[i];
+    fullAssignments.push({ role: role.id, position: nextPos });
+    if (role.position !== nextPos) {
+      changes.push({
+        roleId: role.id,
+        name: role.name,
+        from: role.position,
+        to: nextPos,
+      });
+    }
+  }
+
+  return { changes, fullAssignments, blocked, missing };
+}
+
+async function fetchGuildRolesMap(guild: Guild): Promise<Collection<string, Role>> {
+  if (typeof guild.roles?.fetch === 'function') {
+    const fetched = await guild.roles.fetch().catch(() => null);
+    if (fetched && typeof fetched.get === 'function') return fetched;
+  }
+  return guild.roles.cache;
+}
+
+async function fetchAuditRoleUpdateTimestamps(
+  guild: Guild,
+  managedRoleIds: Set<string>,
+): Promise<Map<string, number>> {
+  const latestByRole = new Map<string, number>();
+  if (typeof guild.fetchAuditLogs !== 'function') return latestByRole;
+  try {
+    const logs = await guild.fetchAuditLogs({ type: AuditLogEvent.RoleUpdate, limit: 100 });
+    const botId = guild.client?.user?.id ?? null;
+    for (const entry of logs.entries.values()) {
+      const targetId = entry.targetId;
+      if (!targetId || !managedRoleIds.has(targetId)) continue;
+      if (botId && entry.executorId === botId) continue;
+      const prev = latestByRole.get(targetId) ?? 0;
+      if (entry.createdTimestamp > prev) {
+        latestByRole.set(targetId, entry.createdTimestamp);
+      }
+    }
+  } catch {
+    // Audit log permissions may be unavailable in restricted guilds or mocks.
+  }
+  return latestByRole;
+}
+
+export async function syncRoleDefinitionsBetweenGuilds(
+  sourceGuild: Guild,
+  targetGuild: Guild,
+  {
+    actorId = null,
+    reason = 'Cross-guild role definition sync',
+    dryRun = false,
+    logChange = true,
+    syncPermissions,
+  }: {
+    actorId?: string | null;
+    reason?: string;
+    dryRun?: boolean;
+    logChange?: boolean;
+    syncPermissions?: boolean;
+  } = {},
+): Promise<RoleDefinitionSyncResult> {
+  const base: RoleDefinitionSyncResult = {
+    sourceGuildId: sourceGuild.id,
+    targetGuildId: targetGuild.id,
+    status: 'ignored',
+    changes: [],
+    permissionDiffs: [],
+    blocked: [],
+    missing: [],
+  };
+  if (!sourceGuild || !targetGuild || sourceGuild.id === targetGuild.id) return base;
+  const targetCfg = getGuildConfig(targetGuild.id);
+  const sourceCfg = getGuildConfig(sourceGuild.id);
+  if (targetCfg.roleSync?.syncDefinitions === false || sourceCfg.roleSync?.syncDefinitions === false) return base;
+
+  const entries = buildCanonicalEntries(sourceGuild.id, targetGuild.id);
+  if (!entries.length) return base;
+
+  const pairKey = makePairKey(sourceGuild.id, targetGuild.id);
+  return withSyncLock(`role-def:${pairKey}`, 'defs', async () => {
+    const [sourceRoles, targetRoles] = await Promise.all([
+      fetchGuildRolesMap(sourceGuild),
+      fetchGuildRolesMap(targetGuild),
+    ]);
+    const me = targetGuild.members.me ?? (await targetGuild.members.fetchMe().catch(() => null));
+    const canManageRoles = Boolean(me?.permissions?.has?.(PermissionsBitField.Flags.ManageRoles));
+    const botHighestPos = me?.roles?.highest?.position ?? 0;
+    const sourceIsLow = sourceGuild.id < targetGuild.id;
+    const enhancedSrc = guildSupportsEnhancedColors(sourceGuild);
+    const enhanced = guildSupportsEnhancedColors(targetGuild);
+    const applyPerms = syncPermissions ?? Boolean(targetCfg.roleSync?.syncPermissions === true);
+
+    const changes: RoleDefinitionChange[] = [];
+    const permissionDiffs: RolePermissionDiff[] = [];
+    const blocked: string[] = [];
+    const missing: string[] = [];
+    let failedError: string | undefined;
+
+    for (const entry of entries) {
+      const srcId = sourceIsLow ? entry.lowRoleId : entry.highRoleId;
+      const dstId = sourceIsLow ? entry.highRoleId : entry.lowRoleId;
+      const src = sourceRoles.get(srcId);
+      const dst = targetRoles.get(dstId);
+      if (!src || !dst) {
+        missing.push(dstId);
+        continue;
+      }
+      if (dst.managed || dst.id === targetGuild.id) {
+        blocked.push(dst.id);
+        continue;
+      }
+      const { patch, fields, permissionDiff } = computeRoleDefinitionDiff(src, dst, {
+        sourceSupportsEnhancedColors: enhancedSrc,
+        targetSupportsEnhancedColors: enhanced,
+        syncPermissions: applyPerms,
+      });
+      if (permissionDiff && !applyPerms) permissionDiffs.push(permissionDiff);
+      if (!fields.length) continue;
+      if (!canManageRoles || (botHighestPos > 0 && dst.position >= botHighestPos)) {
+        blocked.push(dst.id);
+        continue;
+      }
+      if (!dryRun) {
+        const sig = roleDefSignature(src, { includeEnhancedColors: enhanced, includePermissions: applyPerms });
+        markRecentRoleDefWrite(targetGuild.id, dst.id, sig);
+        const release = beginInternalRoleOp(dst.id);
+        try {
+          const updated = await dst.edit({
+            ...patch,
+            reason: truncate(`${reason} (from ${sourceGuild.id})`, 480),
+          });
+          trySaveRoleSnapshot(updated ?? dst);
+        } catch (err) {
+          recentRoleDefWrites.delete(`${targetGuild.id}:${dst.id}`);
+          failedError = err instanceof Error ? err.message : String(err);
+          continue;
+        } finally {
+          release();
+        }
+      }
+      changes.push({ roleId: dst.id, name: src.name, fields });
+    }
+
+    if (!dryRun && logChange && changes.length > 0) {
+      const lines = changes.map((c) => `• <@&${c.roleId}> (\`${escapeMarkdown(c.name)}\`): ${c.fields.join(', ')}`);
+      await sendModLog(
+        targetGuild,
+        baseEmbed(COLORS.info)
+          .setTitle('Role Definitions Synced')
+          .setDescription([
+            `**Source Guild:** ${escapeMarkdown(sourceGuild.name)} (\`${sourceGuild.id}\`)`,
+            `**Triggered by:** ${actorId ? `<@${actorId}>` : 'Automatic Role Sync'}`,
+            ...lines.slice(0, 20),
+          ].join('\n'))
+          .setTimestamp(Date.now()),
+      ).catch(() => null);
+    }
+
+    const status = changes.length > 0
+      ? 'updated'
+      : failedError
+        ? 'error'
+        : blocked.length > 0 && missing.length === 0
+          ? 'blocked'
+          : 'unchanged';
+
+    return {
+      sourceGuildId: sourceGuild.id,
+      targetGuildId: targetGuild.id,
+      status,
+      changes,
+      permissionDiffs,
+      blocked,
+      missing,
+      ...(failedError ? { error: failedError } : {}),
+    };
+  });
+}
+
+export async function syncRolePositionsBetweenGuilds(
+  sourceGuild: Guild,
+  targetGuild: Guild,
+  {
+    actorId = null,
+    reason = 'Cross-guild role order sync',
+    dryRun = false,
+    logChange = true,
+  }: {
+    actorId?: string | null;
+    reason?: string;
+    dryRun?: boolean;
+    logChange?: boolean;
+  } = {},
+): Promise<RoleOrderSyncResult> {
+  const base: RoleOrderSyncResult = {
+    sourceGuildId: sourceGuild.id,
+    targetGuildId: targetGuild.id,
+    status: 'ignored',
+    changes: [],
+    blocked: [],
+    missing: [],
+  };
+  if (!sourceGuild || !targetGuild || sourceGuild.id === targetGuild.id) return base;
+  const targetCfg = getGuildConfig(targetGuild.id);
+  const sourceCfg = getGuildConfig(sourceGuild.id);
+  if (targetCfg.roleSync?.syncPositions === false || sourceCfg.roleSync?.syncPositions === false) return base;
+
+  const pairs = buildPositionPairs(sourceGuild.id, targetGuild.id);
+  if (!pairs.length) return base;
+
+  const pairKey = makePairKey(sourceGuild.id, targetGuild.id);
+  return withSyncLock(`role-order:${pairKey}`, 'order', async () => {
+    const [sourceRoles, targetRoles] = await Promise.all([
+      fetchGuildRolesMap(sourceGuild),
+      fetchGuildRolesMap(targetGuild),
+    ]);
+    const me = targetGuild.members.me ?? (await targetGuild.members.fetchMe().catch(() => null));
+    const canManageRoles = Boolean(me?.permissions?.has?.(PermissionsBitField.Flags.ManageRoles));
+    const botHighestPos = me?.roles?.highest?.position ?? 0;
+
+    const plan = computeRolePositionPlan({
+      sourceRoles,
+      targetRoles,
+      pairs,
+      sourceGuildId: sourceGuild.id,
+      targetGuildId: targetGuild.id,
+      targetBotHighestPos: botHighestPos,
+    });
+
+    if (!plan.changes.length) {
+      return {
+        sourceGuildId: sourceGuild.id,
+        targetGuildId: targetGuild.id,
+        status: 'unchanged',
+        changes: [],
+        blocked: plan.blocked,
+        missing: plan.missing,
+        verified: true,
+      };
+    }
+
+    if (!canManageRoles) {
+      return {
+        sourceGuildId: sourceGuild.id,
+        targetGuildId: targetGuild.id,
+        status: 'blocked',
+        changes: [],
+        blocked: plan.changes.map((c) => c.roleId),
+        missing: plan.missing,
+        error: 'Bot is missing Manage Roles in target guild.',
+      };
+    }
+
+    let verified = true;
+    if (!dryRun) {
+      markRecentRoleOrderWrite(targetGuild.id);
+      const releases = plan.fullAssignments.map((item) => beginInternalRoleOp(item.role));
+      try {
+        await targetGuild.roles.setPositions(plan.fullAssignments);
+        const refreshed = await fetchGuildRolesMap(targetGuild);
+        const postPlan = computeRolePositionPlan({
+          sourceRoles,
+          targetRoles: refreshed,
+          pairs,
+          sourceGuildId: sourceGuild.id,
+          targetGuildId: targetGuild.id,
+          targetBotHighestPos: botHighestPos,
+        });
+        verified = postPlan.changes.length === 0;
+        for (const item of plan.fullAssignments) {
+          const updatedRole = refreshed.get(item.role);
+          if (updatedRole) trySaveRoleSnapshot(updatedRole);
+        }
+      } catch (err) {
+        recentRoleOrderWrites.delete(targetGuild.id);
+        return {
+          sourceGuildId: sourceGuild.id,
+          targetGuildId: targetGuild.id,
+          status: 'error',
+          changes: [],
+          blocked: plan.blocked,
+          missing: plan.missing,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      } finally {
+        for (const release of releases) release();
+      }
+
+      if (logChange) {
+        const preview = plan.changes
+          .slice(0, 20)
+          .map((c) => `• <@&${c.roleId}> (\`${escapeMarkdown(c.name)}\`): \`${c.from}\` → \`${c.to}\``);
+        await sendModLog(
+          targetGuild,
+          baseEmbed(COLORS.info)
+            .setTitle('Role Order Synced')
+            .setDescription([
+              `**Source Guild:** ${escapeMarkdown(sourceGuild.name)} (\`${sourceGuild.id}\`)`,
+              `**Triggered by:** ${actorId ? `<@${actorId}>` : 'Automatic Role Order Sync'}`,
+              `**Verified:** ${verified ? 'Yes' : 'Partial'}`,
+              ...preview,
+              ...(plan.changes.length > 20 ? [`…and ${plan.changes.length - 20} more`] : []),
+            ].join('\n'))
+            .setTimestamp(Date.now()),
+        ).catch(() => null);
+      }
+    }
+
+    return {
+      sourceGuildId: sourceGuild.id,
+      targetGuildId: targetGuild.id,
+      status: 'updated',
+      changes: plan.changes,
+      blocked: plan.blocked,
+      missing: plan.missing,
+      verified,
+    };
+  });
+}
+
+export async function syncBidirectionalRoleStructure(
+  guildA: Guild,
+  guildB: Guild,
+  {
+    direction = 'auto',
+    actorId = null,
+    reason = 'Cross-guild role structure sync',
+    dryRun = false,
+    logChange = true,
+    syncDefs = true,
+    syncOrder = true,
+  }: {
+    direction?: RoleSyncDirection;
+    actorId?: string | null;
+    reason?: string;
+    dryRun?: boolean;
+    logChange?: boolean;
+    syncDefs?: boolean;
+    syncOrder?: boolean;
+  } = {},
+): Promise<RoleStructureSyncResult> {
+  const pair = getBidirectionalPairs(guildA.id).find((p) => p.pairKey === makePairKey(guildA.id, guildB.id));
+  if (!pair) {
+    const definitions = syncDefs
+      ? await syncRoleDefinitionsBetweenGuilds(guildA, guildB, { actorId, reason, dryRun, logChange })
+      : null;
+    const order = syncOrder
+      ? await syncRolePositionsBetweenGuilds(guildA, guildB, { actorId, reason, dryRun, logChange })
+      : null;
+    return { sourceGuildId: guildA.id, targetGuildId: guildB.id, definitions, order };
+  }
+
+  let winner = resolveForceWinner(direction, guildA.id, guildB.id, pair);
+  if (!winner) {
+    const [rolesA, rolesB] = await Promise.all([fetchGuildRolesMap(guildA), fetchGuildRolesMap(guildB)]);
+    const posPairs = buildPositionPairs(guildA.id, guildB.id);
+    const aIsLow = guildA.id < guildB.id;
+    const enhancedA = guildSupportsEnhancedColors(guildA);
+    const enhancedB = guildSupportsEnhancedColors(guildB);
+    const anyDefDiff = syncDefs && pair.entries.some((e) => {
+      const rA = rolesA.get(aIsLow ? e.lowRoleId : e.highRoleId);
+      const rB = rolesB.get(aIsLow ? e.highRoleId : e.lowRoleId);
+      if (!rA || !rB) return false;
+      const d = computeRoleDefinitionDiff(rA, rB, {
+        sourceSupportsEnhancedColors: enhancedA,
+        targetSupportsEnhancedColors: enhancedB,
+        syncPermissions: false,
+      });
+      return d.fields.length > 0;
+    });
+    const orderDiff = syncOrder && computeRolePositionPlan({
+      sourceRoles: rolesA,
+      targetRoles: rolesB,
+      pairs: posPairs,
+      sourceGuildId: guildA.id,
+      targetGuildId: guildB.id,
+      targetBotHighestPos: guildB.members.me?.roles?.highest?.position ?? 0,
+    }).changes.length > 0;
+
+    if (!anyDefDiff && !orderDiff) {
+      return {
+        sourceGuildId: pair.primaryGuildId,
+        targetGuildId: pair.primaryGuildId === guildA.id ? guildB.id : guildA.id,
+        definitions: syncDefs ? {
+          sourceGuildId: pair.primaryGuildId,
+          targetGuildId: pair.primaryGuildId === guildA.id ? guildB.id : guildA.id,
+          status: 'unchanged',
+          changes: [],
+          permissionDiffs: [],
+          blocked: [],
+          missing: [],
+        } : null,
+        order: syncOrder ? {
+          sourceGuildId: pair.primaryGuildId,
+          targetGuildId: pair.primaryGuildId === guildA.id ? guildB.id : guildA.id,
+          status: 'unchanged',
+          changes: [],
+          blocked: [],
+          missing: [],
+          verified: true,
+        } : null,
+      };
+    }
+
+    const managedA = new Set(posPairs.map((e) => (aIsLow ? e.lowRoleId : e.highRoleId)));
+    const managedB = new Set(posPairs.map((e) => (aIsLow ? e.highRoleId : e.lowRoleId)));
+    const [tsMapA, tsMapB] = await Promise.all([
+      fetchAuditRoleUpdateTimestamps(guildA, managedA),
+      fetchAuditRoleUpdateTimestamps(guildB, managedB),
+    ]);
+    const latestA = Math.max(0, ...tsMapA.values());
+    const latestB = Math.max(0, ...tsMapB.values());
+    if (latestA > latestB) winner = 'A';
+    else if (latestB > latestA) winner = 'B';
+    else winner = pair.primaryGuildId === guildA.id ? 'A' : 'B';
+  }
+
+  const srcGuild = winner === 'A' ? guildA : guildB;
+  const dstGuild = winner === 'A' ? guildB : guildA;
+  const definitions = syncDefs
+    ? await syncRoleDefinitionsBetweenGuilds(srcGuild, dstGuild, { actorId, reason, dryRun, logChange })
+    : null;
+  const order = syncOrder
+    ? await syncRolePositionsBetweenGuilds(srcGuild, dstGuild, { actorId, reason, dryRun, logChange })
+    : null;
+  return { sourceGuildId: srcGuild.id, targetGuildId: dstGuild.id, definitions, order };
+}
+
+export async function handleGuildRoleUpdateSync(
+  previous: Role | null,
+  role: Role,
+  client: Client,
+): Promise<void> {
+  if (!role?.guild || !isConfiguredGuildId(role.guild.id)) return;
+  if (isInternalRoleOp(role.id)) return;
+  const sourceGuild = role.guild;
+  const pairs = getBidirectionalPairs(sourceGuild.id);
+  const oneWayTargets = getRoleSyncTargets(sourceGuild.id);
+  if (!pairs.length && !oneWayTargets.length) return;
+
+  const defChanged = !previous ||
+    previous.name !== role.name ||
+    previous.hoist !== role.hoist ||
+    previous.mentionable !== role.mentionable ||
+    roleColorsOf(previous).primaryColor !== roleColorsOf(role).primaryColor ||
+    roleColorsOf(previous).secondaryColor !== roleColorsOf(role).secondaryColor ||
+    roleColorsOf(previous).tertiaryColor !== roleColorsOf(role).tertiaryColor ||
+    rolePermBitfieldOf(previous) !== rolePermBitfieldOf(role);
+  const posChanged = !previous || previous.position !== role.position;
+  if (!defChanged && !posChanged) return;
+
+  const targets: Array<{ peerGuild: Guild; pairKey: string; isCanonicalDef: boolean; isPosRole: boolean }> = [];
+  const handled = new Set<string>();
+
+  for (const pair of pairs) {
+    handled.add(pair.pairKey);
+    const peerId = pair.lowGuildId === sourceGuild.id ? pair.highGuildId : pair.lowGuildId;
+    const peerGuild = client.guilds.cache.get(peerId);
+    if (!peerGuild) continue;
+    const isLow = sourceGuild.id === pair.lowGuildId;
+    const isCanonicalDef = pair.entries.some((e) => (isLow ? e.lowRoleId : e.highRoleId) === role.id);
+    const posPairs = buildPositionPairs(sourceGuild.id, peerGuild.id);
+    const isPosRole = posPairs.some((e) => (isLow ? e.lowRoleId : e.highRoleId) === role.id);
+    if (isCanonicalDef || isPosRole) {
+      targets.push({ peerGuild, pairKey: pair.pairKey, isCanonicalDef, isPosRole });
+    }
+  }
+  for (const targetId of oneWayTargets) {
+    const pairKey = makePairKey(sourceGuild.id, targetId);
+    if (handled.has(pairKey)) continue;
+    const peerGuild = client.guilds.cache.get(targetId);
+    if (!peerGuild) continue;
+    const [lowId] = [sourceGuild.id, targetId].sort();
+    const isLow = sourceGuild.id === lowId;
+    const defEntries = buildCanonicalEntries(sourceGuild.id, targetId);
+    const posEntries = buildPositionPairs(sourceGuild.id, targetId);
+    const isCanonicalDef = defEntries.some((e) => (isLow ? e.lowRoleId : e.highRoleId) === role.id);
+    const isPosRole = posEntries.some((e) => (isLow ? e.lowRoleId : e.highRoleId) === role.id);
+    if (isCanonicalDef || isPosRole) {
+      targets.push({ peerGuild, pairKey, isCanonicalDef, isPosRole });
+    }
+  }
+
+  for (const { peerGuild, pairKey, isCanonicalDef, isPosRole } of targets) {
+    if (defChanged && isCanonicalDef) {
+      const enhanced = guildSupportsEnhancedColors(sourceGuild) && guildSupportsEnhancedColors(peerGuild);
+      const sig = roleDefSignature(role, { includeEnhancedColors: enhanced, includePermissions: Boolean(getGuildConfig(peerGuild.id).roleSync?.syncPermissions === true) });
+      if (!consumeRecentRoleDefWrite(sourceGuild.id, role.id, sig)) {
+        const timerKey = `${pairKey}:${role.id}`;
+        const prevTimer = pendingRoleDefTimers.get(timerKey);
+        if (prevTimer) clearTimeout(prevTimer);
+        const timer = setTimeout(() => {
+          pendingRoleDefTimers.delete(timerKey);
+          void syncRoleDefinitionsBetweenGuilds(sourceGuild, peerGuild, {
+            reason: 'Live cross-guild role definition sync',
+          }).catch((err) =>
+            console.error('[role-sync] Live role definition sync failed:', role.id, err instanceof Error ? err.message : String(err)),
+          );
+        }, ROLE_DEF_DEBOUNCE_MS);
+        timer.unref?.();
+        pendingRoleDefTimers.set(timerKey, timer);
+      }
+    }
+
+    if (posChanged && isPosRole && !isRecentRoleOrderWrite(sourceGuild.id)) {
+      const prevTimer = pendingRoleOrderTimers.get(pairKey);
+      if (prevTimer) clearTimeout(prevTimer);
+      const timer = setTimeout(() => {
+        pendingRoleOrderTimers.delete(pairKey);
+        void syncRolePositionsBetweenGuilds(sourceGuild, peerGuild, {
+          reason: 'Live cross-guild role order sync',
+        }).catch((err) =>
+          console.error('[role-sync] Live role order sync failed:', pairKey, err instanceof Error ? err.message : String(err)),
+        );
+      }, ROLE_ORDER_DEBOUNCE_MS);
+      timer.unref?.();
+      pendingRoleOrderTimers.set(pairKey, timer);
+    }
+  }
+}
+
+export function startRoleSyncMonitor(client: Client): boolean {
+  if (roleSyncMonitorInterval) return false;
+  roleSyncMonitorInterval = setInterval(() => {
+    if (roleSyncMonitorRunning) return;
+    roleSyncMonitorRunning = true;
+    void (async () => {
+      try {
+        for (const { sourceGuildId, targetGuildId, mode } of getConfiguredRoleSyncPairs()) {
+          const src = client.guilds.cache.get(sourceGuildId);
+          const dst = client.guilds.cache.get(targetGuildId);
+          if (!src || !dst) continue;
+          if (mode === 'bidirectional') {
+            await syncBidirectionalRoleStructure(src, dst, { reason: 'Periodic role structure reconciliation' });
+          } else {
+            await syncRoleDefinitionsBetweenGuilds(src, dst, { reason: 'Periodic role definition reconciliation' });
+            await syncRolePositionsBetweenGuilds(src, dst, { reason: 'Periodic role order reconciliation' });
+          }
+          await syncAllTargetGuildMembers(src, dst, { reason: 'Periodic UID role reconciliation' });
+        }
+      } catch (err) {
+        console.error('[role-sync] Periodic monitor failed:', err instanceof Error ? err.message : String(err));
+      } finally {
+        roleSyncMonitorRunning = false;
+      }
+    })();
+  }, ROLE_SYNC_MONITOR_INTERVAL_MS);
+  roleSyncMonitorInterval.unref?.();
+  return true;
+}
+
+export function clearRoleSyncCachesForTests(): void {
+  recentSyncWrites.clear();
+  recentRoleDefWrites.clear();
+  recentRoleOrderWrites.clear();
+  for (const t of pendingRoleDefTimers.values()) clearTimeout(t);
+  pendingRoleDefTimers.clear();
+  for (const t of pendingRoleOrderTimers.values()) clearTimeout(t);
+  pendingRoleOrderTimers.clear();
 }
 
 export function getRoleSyncTargets(sourceGuildId: string): string[] {
@@ -1199,12 +2118,7 @@ export async function syncAllTargetGuildMembers(
       fetchAuditRoleTimestamps(targetGuild, managedB),
     ]);
 
-    let forceWinner: 'A' | 'B' | null = null;
-    if (direction === 'hq_to_main') {
-      forceWinner = sourceGuild.id === biPair.primaryGuildId ? 'A' : 'B';
-    } else if (direction === 'main_to_hq') {
-      forceWinner = sourceGuild.id === biPair.primaryGuildId ? 'B' : 'A';
-    }
+    const forceWinner = resolveForceWinner(direction, sourceGuild.id, targetGuild.id, biPair);
 
     const summary: RoleSyncBatchResult = {
       targetGuildId: targetGuild.id,
@@ -1301,10 +2215,27 @@ export async function syncAllTargetGuildMembers(
 export async function syncAllConfiguredGuilds(client: Client): Promise<RoleSyncBatchResult[]> {
   const pairs = getConfiguredRoleSyncPairs();
   const summaries: RoleSyncBatchResult[] = [];
-  for (const { sourceGuildId, targetGuildId } of pairs) {
+  for (const { sourceGuildId, targetGuildId, mode } of pairs) {
     const sourceGuild = client.guilds.cache.get(sourceGuildId);
     const targetGuild = client.guilds.cache.get(targetGuildId);
     if (!sourceGuild || !targetGuild) continue;
+    if (mode === 'bidirectional') {
+      const struct = await syncBidirectionalRoleStructure(sourceGuild, targetGuild, {
+        reason: 'Startup role structure sync',
+      });
+      if (struct.definitions?.status === 'updated' || struct.order?.status === 'updated') {
+        console.log('[role-sync] Startup structure sync:', JSON.stringify({
+          sourceGuildId: struct.sourceGuildId,
+          targetGuildId: struct.targetGuildId,
+          defsUpdated: struct.definitions?.changes.length ?? 0,
+          orderUpdated: struct.order?.changes.length ?? 0,
+          orderVerified: struct.order?.verified ?? true,
+        }));
+      }
+    } else {
+      await syncRoleDefinitionsBetweenGuilds(sourceGuild, targetGuild, { reason: 'Startup role definition sync' });
+      await syncRolePositionsBetweenGuilds(sourceGuild, targetGuild, { reason: 'Startup role order sync' });
+    }
     const batch = await syncAllTargetGuildMembers(sourceGuild, targetGuild, {
       reason: 'Startup UID role sync',
     });
@@ -1350,6 +2281,9 @@ export async function executeRoleSync(interaction: ChatInputCommandInteraction<'
   const rawDirection = interaction.options.getString('direction');
   const direction: RoleSyncDirection =
     rawDirection === 'hq_to_main' || rawDirection === 'main_to_hq' ? rawDirection : 'auto';
+  const rawScope = interaction.options.getString?.('scope');
+  const scope: RoleSyncScope =
+    rawScope === 'members' || rawScope === 'definitions' || rawScope === 'order' ? rawScope : 'all';
   const targetUid = targetUser?.id ?? null;
 
   const blocks: string[] = [];
@@ -1366,6 +2300,73 @@ export async function executeRoleSync(interaction: ChatInputCommandInteraction<'
       continue;
     }
 
+    const structLines: string[] = [];
+    if (!targetUid && scope !== 'members') {
+      const wantDefs = scope === 'all' || scope === 'definitions';
+      const wantOrder = scope === 'all' || scope === 'order';
+      const struct = mode === 'bidirectional'
+        ? await syncBidirectionalRoleStructure(sourceGuild, targetGuild, {
+            direction,
+            actorId: interaction.user.id,
+            reason: `Manual role structure sync (${direction}) by ${interaction.user.id}`,
+            dryRun,
+            syncDefs: wantDefs,
+            syncOrder: wantOrder,
+          })
+        : {
+            sourceGuildId: sourceGuild.id,
+            targetGuildId: targetGuild.id,
+            definitions: wantDefs
+              ? await syncRoleDefinitionsBetweenGuilds(sourceGuild, targetGuild, {
+                  actorId: interaction.user.id,
+                  reason: `Manual role definition sync by ${interaction.user.id}`,
+                  dryRun,
+                })
+              : null,
+            order: wantOrder
+              ? await syncRolePositionsBetweenGuilds(sourceGuild, targetGuild, {
+                  actorId: interaction.user.id,
+                  reason: `Manual role order sync by ${interaction.user.id}`,
+                  dryRun,
+                })
+              : null,
+          };
+
+      if (struct.definitions) {
+        const d = struct.definitions;
+        if (d.status === 'updated') totalUpdated += d.changes.length;
+        if (d.status === 'blocked' || d.blocked.length) totalBlocked += d.blocked.length || 1;
+        if (d.status === 'error') totalFailed++;
+        structLines.push(quoteLine(
+          dryRun ? 'Definitions (preview)' : 'Definitions',
+          d.changes.length ? `${d.changes.length} role(s) (${d.changes.map((c) => escapeMarkdown(c.name)).slice(0, 6).join(', ')})` : d.status,
+        ));
+        if (d.permissionDiffs.length) {
+          structLines.push(quoteLine(
+            'Permission diffs skipped',
+            d.permissionDiffs.map((p) => `\`${escapeMarkdown(p.name)}\``).join(', '),
+          ));
+        }
+      }
+      if (struct.order) {
+        const o = struct.order;
+        if (o.status === 'updated') totalUpdated += o.changes.length;
+        if (o.status === 'blocked' || o.blocked.length) totalBlocked += o.blocked.length || 1;
+        if (o.status === 'error') totalFailed++;
+        structLines.push(quoteLine(
+          dryRun ? 'Role order (preview)' : 'Role order',
+          o.changes.length ? `${o.changes.length} role(s) reordered${dryRun ? '' : o.verified ? ' (verified)' : ' (partial)'}` : o.status,
+        ));
+      }
+      if (scope !== 'all') {
+        const pairTitle = mode === 'bidirectional'
+          ? `**${escapeMarkdown(sourceGuild.name)} ↔ ${escapeMarkdown(targetGuild.name)}** (${direction})`
+          : `**${escapeMarkdown(sourceGuild.name)} → ${escapeMarkdown(targetGuild.name)}**`;
+        blocks.push([pairTitle, ...structLines].join('\n'));
+        continue;
+      }
+    }
+
     if (targetUid) {
       let res: RoleSyncMemberResult;
       const biPair = mode === 'bidirectional'
@@ -1373,9 +2374,7 @@ export async function executeRoleSync(interaction: ChatInputCommandInteraction<'
         : undefined;
 
       if (biPair) {
-        let forceWinner: 'A' | 'B' | null = null;
-        if (direction === 'hq_to_main') forceWinner = sourceGuild.id === biPair.primaryGuildId ? 'A' : 'B';
-        else if (direction === 'main_to_hq') forceWinner = sourceGuild.id === biPair.primaryGuildId ? 'B' : 'A';
+        const forceWinner = resolveForceWinner(direction, sourceGuild.id, targetGuild.id, biPair);
         const [auditA, auditB] = await Promise.all([
           fetchAuditRoleTimestamps(sourceGuild, collectManagedIdsSet(sourceGuild.id, biPair)),
           fetchAuditRoleTimestamps(targetGuild, collectManagedIdsSet(targetGuild.id, biPair)),
@@ -1447,6 +2446,7 @@ export async function executeRoleSync(interaction: ChatInputCommandInteraction<'
 
       const lines = [
         pairTitle,
+        ...structLines,
         quoteLine('Scanned', String(batch.scanned)),
         quoteLine(dryRun ? 'Would update' : 'Updated', String(batch.updated)),
         quoteLine('Unchanged', String(batch.unchanged)),

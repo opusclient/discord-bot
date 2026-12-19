@@ -20,7 +20,7 @@ import { refreshSelfRolesPanelMessage } from '../services/selfroles.js';
 import { refreshTicketPanelMessage } from '../services/tickets.js';
 import { reconcileStaffNicknames } from '../services/staffNicknames.js';
 import { reconcileAllRoleBranches } from '../services/roleBranchService.js';
-import { syncAllConfiguredGuilds } from '../services/roleSync.js';
+import { startRoleSyncMonitor, syncAllConfiguredGuilds } from '../services/roleSync.js';
 import { reconcileEmailAccounts } from '../services/emailService.js';
 import { runEmailVerificationPoll, startEmailVerificationPoller } from '../services/emailUi.js';
 import { syncGuildSlashCommands } from '../services/slashSync.js';
@@ -80,6 +80,7 @@ export async function execute(client: Client) {
   await syncAllConfiguredGuilds(client).then(results => {
     if (results.length) console.log('[role-sync] Startup UID sync:', JSON.stringify(results.map(({ targetGuildId, scanned, updated, unchanged, blocked, failed }) => ({ targetGuildId, scanned, updated, unchanged, blocked, failed }))));
   }).catch(error => console.error('[role-sync] Startup UID sync failed:', error.message));
+  startRoleSyncMonitor(client);
   if (primaryGuild) {
     await reconcileEmailAccounts(primaryGuild).then(result => console.log('[email] Startup reconciliation:', JSON.stringify(result))).catch(error => console.error('[email] Startup reconciliation failed:', error.message));
     await runEmailVerificationPoll(client).catch(error => console.warn('[email] Startup verification poll failed:', error instanceof Error ? error.message : String(error)));

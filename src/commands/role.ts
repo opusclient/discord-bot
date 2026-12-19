@@ -13,7 +13,7 @@ export const data = new SlashCommandBuilder()
     .addStringOption(o => o.setName('reason').setDescription('Audit reason').setMaxLength(500)))
   .addSubcommand(s => s.setName('remove').setDescription('Remove a role from a member').addUserOption(userOption).addRoleOption(roleOption)
     .addStringOption(o => o.setName('reason').setDescription('Audit reason').setMaxLength(500)))
-  .addSubcommand(s => s.setName('sync').setDescription('Sync team roles across Main and HQ using Discord UID')
+  .addSubcommand(s => s.setName('sync').setDescription('Sync team roles, definitions, and order across Main and HQ')
     .addUserOption(o => o.setName('user').setDescription('Optional member to sync (empty = sync all members)'))
     .addBooleanOption(o => o.setName('dry_run').setDescription('Preview role changes without applying them'))
     .addStringOption(o => o.setName('direction').setDescription('Sync direction (default: latest change wins)')
@@ -21,6 +21,13 @@ export const data = new SlashCommandBuilder()
         { name: 'Auto (Latest Change Wins)', value: 'auto' },
         { name: 'HQ -> Main', value: 'hq_to_main' },
         { name: 'Main -> HQ', value: 'main_to_hq' },
+      ))
+    .addStringOption(o => o.setName('scope').setDescription('What to sync (default: all)')
+      .addChoices(
+        { name: 'All (Members + Definitions + Order)', value: 'all' },
+        { name: 'Members Only', value: 'members' },
+        { name: 'Role Order Only', value: 'order' },
+        { name: 'Role Definitions Only', value: 'definitions' },
       )));
 
 export async function execute(interaction: ChatInputCommandInteraction<'cached'>) {

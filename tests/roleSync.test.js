@@ -47,11 +47,17 @@ const hqModLogId = '1579375116616470648';
 
 const { config, updateFileConfig } = await import('../src/config.js');
 const {
+  clearRoleSyncCachesForTests,
+  computeRoleDefinitionDiff,
+  computeRolePositionPlan,
   computeRoleSyncDelta,
   getConfiguredRoleSyncPairs,
   syncAllTargetGuildMembers,
+  syncBidirectionalRoleStructure,
   syncMemberRolesFromSource,
   syncMemberFromSourceGuild,
+  syncRoleDefinitionsBetweenGuilds,
+  syncRolePositionsBetweenGuilds,
   syncTargetMemberOnJoin,
   syncMemberOnDeparture,
   executeRoleSync,
@@ -603,6 +609,242 @@ test('bidirectional latest-write-wins sync + Client Developer + HQ onboarding wa
   // Restore original config so test.after cleanly removes temp dir.
   assert.equal(getConfiguredRoleSyncPairs(hqGuildId).length, 1);
   assert.equal(getConfiguredRoleSyncPairs(hqGuildId)[0].mode, 'bidirectional');
+});
+
+test('role position and definition sync preserve local roles, respect ENHANCED_ROLE_COLORS, and fix Main/HQ direction', async () => {
+  clearRoleSyncCachesForTests();
+  const mainId = config.guildId;
+  const mainMuteId = config.muteRoleId;
+  const hqMuteId = hqRoles.muted;
+
+  updateFileConfig({
+    roleSync: {
+      mode: 'bidirectional',
+      peerGuildId: hqGuildId,
+      sourceGuildId: hqGuildId,
+      primaryGuildId: mainId,
+      grantVerifiedOnMatch: false,
+      removeMissing: true,
+      syncDefinitions: true,
+      syncPositions: true,
+      syncPermissions: false,
+      roleMap: {
+        [hqRoles.founder]: srcRoles.founder,
+        [hqRoles.manager]: srcRoles.manager,
+        [hqRoles.principal]: srcRoles.principal,
+        [hqRoles.developer]: srcRoles.developer,
+        [hqRoles.backend]: srcRoles.backend,
+        [hqRoles.discordDev]: srcRoles.discordDev,
+        [hqRoles.moderator]: srcRoles.moderator,
+        [hqRoles.staffPing]: srcRoles.staffPing,
+      },
+    },
+  });
+  updateFileConfig({
+    roleSync: {
+      mode: 'bidirectional',
+      peerGuildId: mainId,
+      sourceGuildId: mainId,
+      primaryGuildId: mainId,
+      grantVerifiedOnMatch: true,
+      removeMissing: true,
+      syncDefinitions: true,
+      syncPositions: true,
+      syncPermissions: false,
+      roleMap: {
+        [srcRoles.founder]: hqRoles.founder,
+        [srcRoles.manager]: hqRoles.manager,
+        [srcRoles.principal]: hqRoles.principal,
+        [srcRoles.developer]: hqRoles.developer,
+        [srcRoles.backend]: hqRoles.backend,
+        [srcRoles.discordDev]: hqRoles.discordDev,
+        [srcRoles.moderator]: hqRoles.moderator,
+        [srcRoles.staffPing]: hqRoles.staffPing,
+      },
+    },
+    muteRoleId: hqMuteId,
+  }, hqGuildId);
+
+  const makeRichRole = (guild, id, name, position, { primaryColor = 0, secondaryColor = null, hoist = true, mentionable = false, managed = false, perms = 0n } = {}) => {
+    const r = {
+      guild,
+      id,
+      name,
+      position,
+      color: primaryColor,
+      colors: { primaryColor, secondaryColor, tertiaryColor: null },
+      hoist,
+      mentionable,
+      managed,
+      permissions: { bitfield: perms },
+      edits: [],
+      edit: async (patch) => {
+        r.edits.push(patch);
+        if (patch.name !== undefined) r.name = patch.name;
+        if (patch.colors !== undefined) {
+          r.colors = { ...patch.colors };
+          r.color = patch.colors.primaryColor;
+        }
+        if (patch.hoist !== undefined) r.hoist = patch.hoist;
+        if (patch.mentionable !== undefined) r.mentionable = patch.mentionable;
+        if (patch.permissions !== undefined) r.permissions = { bitfield: BigInt(patch.permissions) };
+        return r;
+      },
+    };
+    return r;
+  };
+
+  const mainRoles = new Collection();
+  const hqRolesMap = new Collection();
+  const mainGuild = {
+    id: mainId,
+    name: 'Opus Client',
+    features: ['ENHANCED_ROLE_COLORS'],
+    roles: {
+      cache: mainRoles,
+      fetch: async () => mainRoles,
+      setPositions: async (list) => {
+        for (const item of list) mainRoles.get(item.role).position = item.position;
+        return mainGuild;
+      },
+    },
+    members: { me: { permissions: { has: () => true }, roles: { highest: { position: 28 } } }, fetchMe: async () => mainGuild.members.me },
+    channels: { cache: new Collection(), fetch: async () => null },
+    fetchAuditLogs: async () => ({ entries: new Collection() }),
+  };
+  const hqGuild = {
+    id: hqGuildId,
+    name: 'Opus Client HQ',
+    features: [],
+    roles: {
+      cache: hqRolesMap,
+      fetch: async () => hqRolesMap,
+      setPositions: async (list) => {
+        for (const item of list) hqRolesMap.get(item.role).position = item.position;
+        return hqGuild;
+      },
+    },
+    members: { me: { permissions: { has: () => true }, roles: { highest: { position: 22 } } }, fetchMe: async () => hqGuild.members.me },
+    channels: { cache: new Collection(), fetch: async () => null },
+    fetchAuditLogs: async () => ({ entries: new Collection() }),
+  };
+
+  // Main order: Founder(20) > Principal(19) > Manager(18) > Dev(17) > Backend(16) > DiscordDev(15) > Mod(14) > Staff(13) > Muted(12) > Partner(11)
+  mainRoles.set(srcRoles.founder, makeRichRole(mainGuild, srcRoles.founder, 'Founder', 20, { primaryColor: 0xdf48b6, secondaryColor: 0x2d0d75, perms: 0n }));
+  mainRoles.set(srcRoles.principal, makeRichRole(mainGuild, srcRoles.principal, 'Principal Engineer', 19, { primaryColor: 0x896ffe, secondaryColor: 0x352568, perms: 8n }));
+  mainRoles.set(srcRoles.manager, makeRichRole(mainGuild, srcRoles.manager, 'Manager', 18, { primaryColor: 0xb167d5, secondaryColor: 0x4e1c67 }));
+  mainRoles.set(srcRoles.developer, makeRichRole(mainGuild, srcRoles.developer, 'Developer', 17, { primaryColor: 0x658633 }));
+  mainRoles.set(srcRoles.backend, makeRichRole(mainGuild, srcRoles.backend, 'Backend Developer', 16));
+  mainRoles.set(srcRoles.discordDev, makeRichRole(mainGuild, srcRoles.discordDev, 'Discord Developer', 15));
+  mainRoles.set(srcRoles.moderator, makeRichRole(mainGuild, srcRoles.moderator, 'Moderator', 14));
+  mainRoles.set(srcRoles.staffPing, makeRichRole(mainGuild, srcRoles.staffPing, 'Staff', 13));
+  mainRoles.set(mainMuteId, makeRichRole(mainGuild, mainMuteId, 'Muted', 12, { hoist: false }));
+  mainRoles.set('1572180421637177397', makeRichRole(mainGuild, '1572180421637177397', 'Partner', 11, { hoist: false }));
+
+  // HQ deliberately scrambled: Manager(12) > Principal(11) > DiscordDev(10) > Muted(9) > Mod(8) > Staff(7) > Dev(6) > Backend(5) > Founder(4) > Team(3) > Bot(1, managed)
+  hqRolesMap.set(hqRoles.founder, makeRichRole(hqGuild, hqRoles.founder, 'FounderOld', 4, { primaryColor: 0x111111, perms: 0n }));
+  hqRolesMap.set(hqRoles.principal, makeRichRole(hqGuild, hqRoles.principal, 'Principal Engineer', 11, { primaryColor: 0x896ffe, perms: 0n }));
+  hqRolesMap.set(hqRoles.manager, makeRichRole(hqGuild, hqRoles.manager, 'Manager', 12, { primaryColor: 0xb167d5 }));
+  hqRolesMap.set(hqRoles.developer, makeRichRole(hqGuild, hqRoles.developer, 'Developer', 6, { primaryColor: 0x658633 }));
+  hqRolesMap.set(hqRoles.backend, makeRichRole(hqGuild, hqRoles.backend, 'Backend Developer', 5));
+  hqRolesMap.set(hqRoles.discordDev, makeRichRole(hqGuild, hqRoles.discordDev, 'Discord Developer', 10));
+  hqRolesMap.set(hqRoles.moderator, makeRichRole(hqGuild, hqRoles.moderator, 'Moderator', 8));
+  hqRolesMap.set(hqRoles.staffPing, makeRichRole(hqGuild, hqRoles.staffPing, 'Staff', 7));
+  hqRolesMap.set(hqMuteId, makeRichRole(hqGuild, hqMuteId, 'Muted', 9, { hoist: false }));
+  hqRolesMap.set(hqRoles.team, makeRichRole(hqGuild, hqRoles.team, 'Team', 3, { hoist: false }));
+  hqRolesMap.set('1579372205681287191', makeRichRole(hqGuild, '1579372205681287191', 'Opus System', 1, { managed: true }));
+
+  // Verify enhanced-color preservation: HQ -> Main with matching primaryColor must NOT wipe Main's gradient!
+  const reverseDiff = computeRoleDefinitionDiff(hqRolesMap.get(hqRoles.principal), mainRoles.get(srcRoles.principal), {
+    sourceSupportsEnhancedColors: false,
+    targetSupportsEnhancedColors: true,
+    syncPermissions: false,
+  });
+  assert.deepEqual(reverseDiff.fields, []);
+
+  // Force Main -> HQ definition sync (even when invoked with mainGuild first and primaryGuildId = mainId)
+  const defRes = await syncRoleDefinitionsBetweenGuilds(mainGuild, hqGuild, { logChange: false });
+  assert.equal(defRes.status, 'updated');
+  assert.equal(hqRolesMap.get(hqRoles.founder).name, 'Founder');
+  assert.deepEqual(hqRolesMap.get(hqRoles.founder).colors, { primaryColor: 0xdf48b6, secondaryColor: null, tertiaryColor: null });
+  // Principal Engineer permissions diff (8n vs 0n) must be skipped by default when syncPermissions is false
+  assert.equal(hqRolesMap.get(hqRoles.principal).permissions.bitfield, 0n);
+  assert.equal(defRes.permissionDiffs.some(p => p.roleId === hqRoles.principal), true);
+
+  // Sync role order Main -> HQ (slot-preserving: Team stays 3, Opus System stays 1)
+  const orderRes = await syncRolePositionsBetweenGuilds(mainGuild, hqGuild, { logChange: false });
+  assert.equal(orderRes.status, 'updated');
+  assert.equal(orderRes.verified, true);
+  assert.equal(hqRolesMap.get(hqRoles.founder).position, 12);
+  assert.equal(hqRolesMap.get(hqRoles.principal).position, 11);
+  assert.equal(hqRolesMap.get(hqRoles.manager).position, 10);
+  assert.equal(hqRolesMap.get(hqRoles.developer).position, 9);
+  assert.equal(hqRolesMap.get(hqRoles.backend).position, 8);
+  assert.equal(hqRolesMap.get(hqRoles.discordDev).position, 7);
+  assert.equal(hqRolesMap.get(hqRoles.moderator).position, 6);
+  assert.equal(hqRolesMap.get(hqRoles.staffPing).position, 5);
+  assert.equal(hqRolesMap.get(hqMuteId).position, 4);
+  assert.equal(hqRolesMap.get(hqRoles.team).position, 3);
+  assert.equal(hqRolesMap.get('1579372205681287191').position, 1);
+
+  // Re-running order sync is a clean no-op
+  const repeatOrder = await syncRolePositionsBetweenGuilds(mainGuild, hqGuild, { logChange: false });
+  assert.equal(repeatOrder.status, 'unchanged');
+
+  // Verify computeRolePositionPlan refuses to touch roles >= botHighestPos
+  const mainIsLow = mainId < hqGuildId;
+  const blockedPlan = computeRolePositionPlan({
+    sourceRoles: mainRoles,
+    targetRoles: hqRolesMap,
+    pairs: [
+      { key: 'f', lowRoleId: mainIsLow ? srcRoles.founder : hqRoles.founder, highRoleId: mainIsLow ? hqRoles.founder : srcRoles.founder },
+      { key: 'm', lowRoleId: mainIsLow ? srcRoles.manager : hqRoles.manager, highRoleId: mainIsLow ? hqRoles.manager : srcRoles.manager },
+    ],
+    sourceGuildId: mainId,
+    targetGuildId: hqGuildId,
+    targetBotHighestPos: 12,
+  });
+  assert.deepEqual(blockedPlan.blocked, [hqRoles.founder]);
+
+  // Verify explicit direction 'hq_to_main' beats Main even when primaryGuildId === mainId
+  hqRolesMap.get(hqRoles.manager).name = 'General Manager';
+  const hqWins = await syncBidirectionalRoleStructure(mainGuild, hqGuild, {
+    direction: 'hq_to_main',
+    logChange: false,
+    syncDefs: true,
+    syncOrder: false,
+  });
+  assert.equal(hqWins.sourceGuildId, hqGuildId);
+  assert.equal(mainRoles.get(srcRoles.manager).name, 'General Manager');
+
+  // Verify 'auto' resolves via RoleUpdate audit timestamp (HQ newer wins over Main)
+  hqRolesMap.get(hqRoles.manager).name = 'Ops Manager';
+  hqGuild.fetchAuditLogs = async () => ({
+    entries: new Collection([['1', { targetId: hqRoles.manager, executorId: ownerId, createdTimestamp: 9_000 }]]),
+  });
+  mainGuild.fetchAuditLogs = async () => ({
+    entries: new Collection([['1', { targetId: srcRoles.manager, executorId: ownerId, createdTimestamp: 3_000 }]]),
+  });
+  const autoRes = await syncBidirectionalRoleStructure(mainGuild, hqGuild, {
+    direction: 'auto',
+    logChange: false,
+    syncDefs: true,
+    syncOrder: false,
+  });
+  assert.equal(autoRes.sourceGuildId, hqGuildId);
+  assert.equal(mainRoles.get(srcRoles.manager).name, 'Ops Manager');
+
+  // Verify 'main_to_hq' wins unconditionally even if HQ audit log is newer
+  mainRoles.get(srcRoles.manager).name = 'Manager';
+  const mainForced = await syncBidirectionalRoleStructure(mainGuild, hqGuild, {
+    direction: 'main_to_hq',
+    logChange: false,
+    syncDefs: true,
+    syncOrder: false,
+  });
+  assert.equal(mainForced.sourceGuildId, mainId);
+  assert.equal(hqRolesMap.get(hqRoles.manager).name, 'Manager');
+  clearRoleSyncCachesForTests();
 });
 
 test.after(() => {

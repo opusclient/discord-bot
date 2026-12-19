@@ -112,6 +112,9 @@ const DEFAULT_GUILD_CONFIG = {
     roleMap: {} as Record<string, string>,
     grantVerifiedOnMatch: true,
     removeMissing: true,
+    syncDefinitions: true,
+    syncPositions: true,
+    syncPermissions: false,
   },
   onboarding: {
     waitingChannelId: '',
