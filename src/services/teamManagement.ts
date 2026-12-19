@@ -110,6 +110,6 @@ export function managementEligibilityError(
   if (isEligibleForManagementRole(role.id, roleIds, gid)) return null;
   const cfg = getGuildConfig(gid);
   return role.id === cfg.staffManagementRoleId
-    ? 'Staff Management can be assigned only to Adminstrator or a Development team member.'
+    ? 'Staff Management can be assigned only to Administrator or a Development team member.'
     : 'Development Management can be assigned only to a Manager. Principal Engineer already has this authority automatically.';
 }

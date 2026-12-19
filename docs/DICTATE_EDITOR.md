@@ -4,7 +4,7 @@ The `/dictate` command provides a private web editor for bot-authored announceme
 
 ## Workflow
 
-1. Founder, Manager or Adminstrator invokes `/dictate`.
+1. Founder, Manager or Administrator invokes `/dictate`.
 2. Opus System responds privately with an **Open Web Editor** link.
 3. The editor loads channels the operator may view and the bot may publish to.
 4. Compose an Embed or Markdown text, customize its title and color, and add mentions using **User / Role** and **Channel** pickers.
@@ -29,7 +29,7 @@ Use a dedicated HTTPS hostname; do not publish port `8791` directly. Cloudflare 
 
 ## Security and authorization
 
-- Only guild Owner, Manager or Adminstrator may create a session.
+- Only guild Owner, Manager or Administrator may create a session.
 - Each link contains a cryptographically random, single-use, 15-minute bearer token. Only its SHA-256 hash is stored in the running bot's memory.
 - The token is carried in the URL fragment and removed from browser history when the editor opens. It is transmitted only as an Authorization header to the same-origin API.
 - The session is invalidated on successful publication, expiry or bot restart.

@@ -15,7 +15,7 @@ const verified = config.verifiedRoleId;
 const nameMap = new Map([
   [founder, 'Founder'],
   [manager, 'Manager'],
-  [admin, 'Adminstrator'],
+  [admin, 'Administrator'],
   [moderator, 'Moderator'],
   [staffPing, 'Staff'],
   [support, 'Support'],

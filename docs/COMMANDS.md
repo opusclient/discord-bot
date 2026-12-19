@@ -19,7 +19,7 @@ Invite tracking only credits a new join when the invite-use difference is unambi
 | --- | --- |
 | `/dictate` | Private HTTPS editor with live preview and cursor-positioned user, role and channel mentions; one-time Publish after a permission re-check |
 
-Access: Founder, Manager and Adminstrator; other team ranks are not automatically authorized. See [Dictate web editor](DICTATE_EDITOR.md).
+Access: Founder, Manager and Administrator; other team ranks are not automatically authorized. See [Dictate web editor](DICTATE_EDITOR.md).
 
 ## Tickets
 

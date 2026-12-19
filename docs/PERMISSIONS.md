@@ -6,7 +6,7 @@ This document describes the **implemented Opus System role policy**, separate fr
 
 ```text
 Staff branch:
-Founder > Manager > Adminstrator > Moderator > Support
+Founder > Manager > Administrator > Moderator > Support
 
 Development branch:
 Principal Engineer > Developer
@@ -15,7 +15,7 @@ Principal Engineer > Developer
                     └── Discord Developer
 ```
 
-`Adminstrator` is the spelling of the configured role in the original guild; do not silently rename its configuration key or ID.
+The validator retains the legacy `Adminstrator` spelling as an alias, while both production guilds use `Administrator`. Do not rename configuration keys or role IDs.
 
 **Important:** Discord's visual role positions and the two logical branches are different concepts. A Developer with a Staff role has **two responsibilities**: Development access and whatever moderation authority their Staff role actually grants. Neither responsibility alone automatically grants Staff Management or Development Management commands.
 
@@ -25,11 +25,11 @@ Principal Engineer > Developer
 | --- | --- |
 | Founder | Top organization position; the actual guild owner is exempt from automatic role normalization |
 | Manager | Highest ordinary operational authority; manages team roles using the bot and broad native channel/server permissions |
-| Adminstrator | Highest ordinary Staff position below Manager |
+| Administrator | Highest ordinary Staff position below Manager |
 | Moderator | Moderation duties and authorized ticket access |
 | Support | Approved ticket support categories; not equivalent to unrestricted moderation |
 
-Outside the owner exemption, only the highest applicable Staff rank remains on a member. A promotion or demotion clears conflicting or intermediate Staff ranks. Example: `Adminstrator + Moderator` demoted to `Support` becomes **Support only** on that branch.
+Outside the owner exemption, only the highest applicable Staff rank remains on a member. A promotion or demotion clears conflicting or intermediate Staff ranks. Example: `Administrator + Moderator` demoted to `Support` becomes **Support only** on that branch.
 
 When a Staff member is also an ordinary Developer, a Staff demotion does **not** remove their unrelated Development rank or specialty.
 
@@ -59,7 +59,7 @@ The two management roles delegate **permission to perform team role operations t
 
 | Functional role | Who may hold it | Bot permissions | Not granted |
 | --- | --- | --- | --- |
-| **Staff Management** | Trusted Adminstrator or member with an existing Principal Engineer/Developer rank | `/promote`, `/demote`, and `/role add/remove` when the roles being changed belong to **Staff** | Development branch management, server Administrator, native Manage Roles |
+| **Staff Management** | Trusted Administrator or member with an existing Principal Engineer/Developer rank | `/promote`, `/demote`, and `/role add/remove` when the roles being changed belong to **Staff** | Development branch management, server Administrator, native Manage Roles |
 | **Development Management** | A selected **Manager** | Equivalent role operations within the **Development** branch, including Developer/specialist roles and ranks below the actor's Discord role | Staff branch delegation, server Administrator, native Manage Roles |
 
 **Implicit authorities:**
@@ -68,7 +68,7 @@ The two management roles delegate **permission to perform team role operations t
 - **Manager** manages **Staff** without Staff Management. Manager does **not** automatically manage Development; a Founder must appoint the selected Manager with Development Management because peers at the Manager hierarchy cannot modify one another.
 - **Principal Engineer** automatically manages **Development** without holding Development Management. This does not automatically grant Staff Management.
 - **Discord Developer** retains its configured exceptional Discord Administrator authority and is accepted for Development operations; it remains incompatible with Staff rank roles.
-- A normal Adminstrator or Developer does **not** receive management commands merely from their rank.
+- A normal Administrator or Developer does **not** receive management commands merely from their rank.
 
 **Delegation restrictions:** Only Founder/Manager can grant or revoke either management role using the bot. The selected recipient must already hold the qualifying rank. Neither role can be self-assigned by `/role add`, added to self-role buttons, or obtained via `/promote`. Removing the qualifying rank also removes the delegation at reconciliation. All actions still enforce bot and actor Discord hierarchy and are audited.
 
@@ -142,10 +142,10 @@ See [TICKETS.md](TICKETS.md) for the full model.
 | --- | --- | --- |
 | Developer + Backend Developer + Moderator | Demote Moderator to Support | Developer + Backend Developer + Support |
 | Developer + Moderator | Remove Developer | Moderator (plus unrelated roles) |
-| Principal Engineer + Adminstrator | Demote Adminstrator to Support | Principal Engineer + Support |
+| Principal Engineer + Administrator | Demote Administrator to Support | Principal Engineer + Support |
 | Developer + Discord Developer | Add Moderator | Rejected |
 | Manager | Add Development Access | Rejected: Development access is already available |
-| Adminstrator + Staff Management | Promote Support to Moderator | Allowed, provided target is below Adminstrator in Discord hierarchy |
+| Administrator + Staff Management | Promote Support to Moderator | Allowed, provided target is below Administrator in Discord hierarchy |
 | Developer + Staff Management | Change a Development rank | Rejected without separate Development Management authority |
 | Manager without Development Management | Promote Developer to Principal Engineer | Rejected until delegation is assigned |
 | Manager with Development Management | Promote Developer to Principal Engineer | Allowed if role hierarchy permits |

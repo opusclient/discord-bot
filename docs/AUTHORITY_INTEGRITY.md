@@ -76,3 +76,12 @@ Do not enable automatic rollback until the initial snapshots, alert delivery, au
 - When an unrelated Manager successfully confirms Keep or Restore for a Level 2/3 incident, Opus System sends the guild Founder a private direct message containing the Manager ID, incident ID, action, target and resulting status. It sends no DM to the actor or affected user.
 - When Founder confirms Keep, Restore or overrides a Manager decision, the outcome is recorded to the incident journal and displayed in `#security-alerts` without a ping or direct message to any other person.
 - Unsuccessful or unauthorized review attempts do not notify Founder. DM delivery failures do not invalidate a confirmed decision, but they are logged for operational diagnosis.
+
+
+## Supreme Authority
+
+The primary guild can designate an existing role by its Discord ID using `supremeAuthorityRoleId`. This is the highest internal authority tier, followed by Founder and Manager. Independent Supreme Authority reviewers can override Founder decisions through the verified restoration workflow. A Founder cannot override a Supreme Authority keep through the bot.
+
+The role is not assignable through the bot. OSI recognizes its administrative role changes only when the member holds the configured role, a trusted member snapshot already contains it, the audit attribution is verified, and the change does not modify Supreme Authority membership itself. Such operations remain journaled. Other Anti-Nuke detection, native Discord permission requirements, and the server-owner and role-hierarchy constraints remain in place. A quarantined reviewer cannot use Supreme Authority to release their own quarantine.
+
+Quarantine release verifies restored roles with Discord, resolves the quarantine and its linked authority incident in a single SQLite transaction, and reconciles email entitlement. Failed role restoration leaves both records open. Review-suspended emails are retried during the periodic email sync only when the member is eligible and the authority review is resolved.

@@ -220,7 +220,7 @@ function createMockGuild() {
   addRole(config.guildId, '@everyone', 0, 0n);
   addRole(config.verifiedRoleId, 'Verified', 2, 0n);
   const managerRole = addRole(config.roleBranches.manager, 'Manager', 20, PermissionFlagsBits.ManageGuild | PermissionFlagsBits.ManageChannels | PermissionFlagsBits.BanMembers);
-  const adminRole = addRole(config.roleBranches.staff[2], 'Adminstrator', 14, PermissionFlagsBits.Administrator);
+  const adminRole = addRole(config.roleBranches.staff[2], 'Administrator', 14, PermissionFlagsBits.Administrator);
   addRole(config.roleBranches.staff[3], 'Moderator', 12, 0n);
 
   const attacker = addMember(attackerId, [config.verifiedRoleId, managerRole.id, adminRole.id]);

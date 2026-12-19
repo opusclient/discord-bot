@@ -182,7 +182,7 @@ export function planRoleChange(current: Iterable<string>, { mode, fromId = null,
   }
   if (mode === 'add' && toId === cfg.staffManagementRoleId &&
       ![policy.staff[2], ...policy.development].some(id => before.has(id))) {
-    throw new Error('Staff Management requires Adminstrator or an existing Development rank.');
+    throw new Error('Staff Management requires Administrator or an existing Development rank.');
   }
   if (mode === 'add' && toId === cfg.developmentManagementRoleId &&
       !before.has(policy.manager)) {

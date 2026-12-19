@@ -44,7 +44,7 @@ const roleList = [
   role(backend, 'Backend Developer', 19),
   role(frontend, 'Frontend Developer', 18),
   role(discord, 'Discord Developer', 17),
-  role(admin, 'Adminstrator', 15),
+  role(admin, 'Administrator', 15),
   role(moderator, 'Moderator', 14),
   role(staffPing, 'Staff', 13),
   role(support, 'Support', 12),
@@ -181,7 +181,7 @@ test('promote, demote and role slash commands target a single Discord User optio
   assert.equal(demote.options[2].required, false);
 });
 
-test('Adminstrator with Moderator demoted to Support removes both and preserves Developer branch', async () => {
+test('Administrator with Moderator demoted to Support removes both and preserves Developer branch', async () => {
   const user = makeMember(ids.first, [admin, moderator, staffPing, developer, backend, verified]);
   const { interaction } = makeInteraction('demote', ids.first, getRole(support), getRole(admin),
     new Map([[ids.first, user]]));
@@ -194,19 +194,19 @@ test('Adminstrator with Moderator demoted to Support removes both and preserves 
   const saved = getTeamRoleHistory(config.guildId, ids.first);
   assert.equal(saved.total, 1);
   assert.equal(saved.rows[0].mode, 'demote');
-  assert.equal(saved.rows[0].from_role_name, 'Adminstrator');
+  assert.equal(saved.rows[0].from_role_name, 'Administrator');
   assert.equal(saved.rows[0].to_role_name, 'Support');
-  assert.deepEqual(saved.rows[0].removedRoles.map(role => role.name), ['Adminstrator', 'Moderator']);
+  assert.deepEqual(saved.rows[0].removedRoles.map(role => role.name), ['Administrator', 'Moderator']);
   const dm = user.member.user.sent[0];
   assert.equal(dm.flags, MessageFlags.IsComponentsV2);
   const text = resultText(dm.components[0].toJSON());
   assert.match(text, /Roles removed \(2\)/);
-  assert.match(text, /Adminstrator/);
+  assert.match(text, /Administrator/);
   assert.match(text, /Moderator/);
   assert.match(text, /Support/);
 });
 
-test('Support promoted to Adminstrator removes the lower Staff roles while retaining Developer', async () => {
+test('Support promoted to Administrator removes the lower Staff roles while retaining Developer', async () => {
   const user = makeMember(ids.first, [support, moderator, staffPing, developer, frontend, linked]);
   const { interaction } = makeInteraction('promote', ids.first, getRole(admin), getRole(moderator),
     new Map([[ids.first, user]]));
@@ -419,7 +419,7 @@ test.after(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-test('Adminstrator delegated Staff Management can promote lower Staff without native Manage Roles', async () => {
+test('Administrator delegated Staff Management can promote lower Staff without native Manage Roles', async () => {
   const user = makeMember(ids.first, [support, staffPing, verified]);
   const { interaction } = makeInteraction('promote', ids.first, getRole(moderator), getRole(support),
     new Map([[ids.first, user]]));
@@ -434,7 +434,7 @@ test('Adminstrator delegated Staff Management can promote lower Staff without na
   same(user.member.roles.cache.keys(), [moderator, staffPing, verified]);
 });
 
-test('Adminstrator without Staff Management cannot promote and delegated Staff manager cannot manage Dev', async () => {
+test('Administrator without Staff Management cannot promote and delegated Staff manager cannot manage Dev', async () => {
   const user = makeMember(ids.first, [support, staffPing, developer, verified]);
   const { interaction, changes } = makeInteraction('promote', ids.first, getRole(moderator), getRole(support),
     new Map([[ids.first, user]]));
@@ -525,7 +525,7 @@ test('Founder alone may grant Development Management and Manager cannot self-del
   assert.match(JSON.stringify(own.changes.at(-1)[1]), /Only Founder/);
 });
 
-test('Staff delegation is revoked in the same atomic update when an Adminstrator is demoted', async () => {
+test('Staff delegation is revoked in the same atomic update when an Administrator is demoted', async () => {
   const user = makeMember(ids.first, [admin, staffPing, config.staffManagementRoleId, verified]);
   const { interaction } = makeInteraction('demote', ids.first, getRole(support), getRole(admin),
     new Map([[ids.first, user]]));

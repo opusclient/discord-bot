@@ -84,16 +84,16 @@ test('Management roles cannot be delegated through unrelated branches', () => {
   assert.equal(teamManagementPermissionError(mock([], true), devManagement, null), null);
 });
 
-test('Staff Management requires Adminstrator or Development rank; Development Management requires Manager', () => {
+test('Staff Management requires Administrator or Development rank; Development Management requires Manager', () => {
   assert.equal(isEligibleForManagementRole(staffManagement.id, [policy.staff[2]]), true);
   assert.equal(isEligibleForManagementRole(staffManagement.id, [policy.developer]), true);
   assert.equal(isEligibleForManagementRole(staffManagement.id, [policy.principal]), true);
   assert.equal(isEligibleForManagementRole(staffManagement.id, [policy.staff[3]]), false);
   assert.equal(isEligibleForManagementRole(devManagement.id, [policy.manager]), true);
   assert.equal(isEligibleForManagementRole(devManagement.id, [policy.principal]), false);
-  assert.match(managementEligibilityError(staffManagement, [policy.staff[3]]), /Adminstrator/);
+  assert.match(managementEligibilityError(staffManagement, [policy.staff[3]]), /Administrator/);
   assert.match(managementEligibilityError(devManagement, [policy.principal]), /only to a Manager/);
-  assert.throws(() => planRoleChange([policy.staff[3]], { mode: 'add', toId: staffManagement.id }), /requires Adminstrator/);
+  assert.throws(() => planRoleChange([policy.staff[3]], { mode: 'add', toId: staffManagement.id }), /requires Administrator/);
   assert.throws(() => planRoleChange([policy.principal], { mode: 'add', toId: devManagement.id }), /requires the Manager/);
   assert.equal(planRoleChange([policy.staff[2]], { mode: 'add', toId: staffManagement.id }).roles.has(staffManagement.id), true);
   assert.equal(planRoleChange([policy.manager], { mode: 'add', toId: devManagement.id }).roles.has(devManagement.id), true);

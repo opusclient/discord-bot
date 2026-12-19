@@ -18,7 +18,7 @@ const userId = '123456789012345678';
 const actorId = '123456789012345677';
 const ownerId = '123456789012345676';
 const firstRole = { id: config.roleBranches.staff[3], name: 'Moderator', position: 12, color: 0 };
-const secondRole = { id: config.roleBranches.staff[2], name: 'Adminstrator', position: 13, color: 0 };
+const secondRole = { id: config.roleBranches.staff[2], name: 'Administrator', position: 13, color: 0 };
 const developer = { id: config.roleBranches.developer, name: 'Developer', position: 18, color: 0x6382A8 };
 
 const profileMember = {
