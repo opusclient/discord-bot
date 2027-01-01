@@ -72,6 +72,7 @@ const DEFAULT_GUILD_CONFIG = {
     },
     autoRecoverChannels: true,
     guardChannelPermissions: true,
+    autoBanUnapprovedBots: true,
   },
   muteInternalCategoryIds: [] as string[],
   mutedBotCmdsChannelId: '',

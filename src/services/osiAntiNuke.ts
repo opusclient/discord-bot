@@ -419,11 +419,36 @@ export async function quarantineExecutor(
   });
 }
 
-async function banUnapprovedBot(guild: Guild, botId: string, executorId: string | null): Promise<string> {
+async function isAutoBanUnapprovedBotsEnabled(guildId?: string | null): Promise<boolean> {
+  return getGuildConfig(guildId).osi?.autoBanUnapprovedBots === true;
+}
+
+async function isBotAddAllowedActor(guild: Guild, actorId: string | null | undefined, clientId?: string | null): Promise<boolean> {
+  if (!actorId) return false;
+  if (await isOsiExemptActor(guild, actorId, clientId, { scope: 'antinuke' })) return true;
+  const principalId = getGuildConfig(guild.id).roleBranches?.principal;
+  if (!principalId) return false;
+  const quarantined = db.prepare(
+    "SELECT 1 FROM osi_quarantines WHERE guild_id=? AND user_id=? AND status='active' LIMIT 1"
+  ).get(guild.id, actorId);
+  if (quarantined) return false;
+  const fetched = typeof guild.members?.fetch === 'function'
+    ? await guild.members.fetch({ user: actorId, force: true, cache: true }).catch(() => null)
+    : null;
+  const member = fetched ?? guild.members?.cache?.get?.(actorId) ?? null;
+  return Boolean(member && !member.user?.bot && member.roles?.cache?.has?.(principalId));
+}
+
+async function banUnapprovedBot(
+  guild: Guild,
+  botId: string,
+  executorId: string | null,
+  { forceAutoBan = false }: { forceAutoBan?: boolean } = {}
+): Promise<string> {
   if (handledRogueBots.has(botId)) return 'already_handled';
   handledRogueBots.add(botId);
   if (handledRogueBots.size > 200) handledRogueBots.clear();
-  if (osiMode() !== 'enforce') return 'monitor_only';
+  if (osiMode() !== 'enforce' && !forceAutoBan) return 'monitor_only';
 
   const botMember = await guild.members.fetch({ user: botId, force: true, cache: true }).catch(() => null);
   const me = guild.members.me ?? await guild.members.fetchMe().catch(() => null);
@@ -469,7 +494,9 @@ async function tryRecreateDeletedRole(guild: Guild, roleId: string): Promise<str
 
 export async function handleAuditLogSecurity(entry: GuildAuditLogsEntry, guild: Guild, client: Client): Promise<void> {
   const mode = osiMode();
-  if (mode === 'off' || !entry || !guild || !isConfiguredGuildId(guild.id)) return;
+  const forceAutoBan = await isAutoBanUnapprovedBotsEnabled(guild?.id);
+  if (!entry || !guild || !isConfiguredGuildId(guild.id)) return;
+  if (mode === 'off' && !(forceAutoBan && entry.action === AuditLogEvent.BotAdd)) return;
   const dedupeKey = entry.id || `${entry.action}:${entry.createdTimestamp}:${entry.targetId}`;
   if (seenAuditIds.has(dedupeKey)) return;
   seenAuditIds.add(dedupeKey);
@@ -480,6 +507,45 @@ export async function handleAuditLogSecurity(entry: GuildAuditLogsEntry, guild: 
 
   const executorId = entry.executorId ?? null;
   if (!executorId) return;
+
+  if (entry.action === AuditLogEvent.BotAdd && entry.targetId) {
+    if (isTrustedBotId(guild, entry.targetId)) return;
+    if (await isBotAddAllowedActor(guild, executorId, client.user?.id)) return;
+    const botOutcome = await banUnapprovedBot(guild, entry.targetId, executorId, { forceAutoBan });
+    if (botOutcome === 'already_handled') return;
+    recordOsiEvent({
+      guildId: guild.id,
+      category: 'antinuke',
+      bucket: 'botAdd',
+      actorId: executorId,
+      targetId: entry.targetId,
+      severity: 3,
+      actionTaken: botOutcome,
+      details: { auditId: entry.id, mode, forceAutoBan },
+    });
+    if (mode === 'enforce') {
+      const hits = recordSlidingHit(guild.id, executorId, 'botAdd', entry.targetId);
+      await quarantineExecutor(guild, executorId, {
+        bucket: 'botAdd',
+        reason: `Added unapproved bot <@${entry.targetId}> (\`${entry.targetId}\`, bot action: \`${botOutcome}\`)`,
+        hits,
+      });
+    } else {
+      await sendSecurityAlertEmbed(guild, {
+        title: 'OPUS SECURITY INTEGRITY  ·  UNAPPROVED BOT AUTO-BANNED',
+        level: 3,
+        description: [
+          `**Bot:** <@${entry.targetId}> (\`${entry.targetId}\`)`,
+          `**Invited by:** <@${executorId}> (\`${executorId}\`)`,
+          `**Bot action:** \`${botOutcome}\``,
+          `**Staff action:** None (\`mode=${mode}\`, bot-only guard active)`,
+        ].join('\n'),
+      });
+    }
+    return;
+  }
+
+  if (mode === 'off') return;
   const auditScope =
     entry.action === AuditLogEvent.RoleCreate ||
     entry.action === AuditLogEvent.RoleUpdate ||
@@ -643,16 +709,19 @@ export async function handleAuditLogSecurity(entry: GuildAuditLogsEntry, guild: 
 
 export async function handleBotJoinSecurity(member: GuildMember, client: Client): Promise<boolean> {
   if (!member?.user?.bot || !isConfiguredGuildId(member.guild?.id)) return false;
-  if (osiMode() === 'off' || isTrustedBotId(member.guild, member.id)) return false;
+  if (isTrustedBotId(member.guild, member.id)) return false;
+  const mode = osiMode();
+  const forceAutoBan = await isAutoBanUnapprovedBotsEnabled(member.guild.id);
+  if (mode === 'off' && !forceAutoBan) return false;
 
   const audit = await fetchAuditActor(member.guild, AuditLogEvent.BotAdd, member.id, { windowMs: 20000 });
-  if (audit.actorId && await isOsiExemptActor(member.guild, audit.actorId, client.user?.id, { scope: 'antinuke' })) {
+  if (audit.actorId && await isBotAddAllowedActor(member.guild, audit.actorId, client.user?.id)) {
     return false;
   }
-  const outcome = await banUnapprovedBot(member.guild, member.id, audit.actorId);
+  const outcome = await banUnapprovedBot(member.guild, member.id, audit.actorId, { forceAutoBan });
   if (outcome === 'already_handled') return true;
 
-  if (audit.actorId) {
+  if (audit.actorId && mode === 'enforce') {
     const hits = recordSlidingHit(member.guild.id, audit.actorId, 'botAdd', member.id);
     await quarantineExecutor(member.guild, audit.actorId, {
       bucket: 'botAdd',
@@ -664,18 +733,20 @@ export async function handleBotJoinSecurity(member: GuildMember, client: Client)
       guildId: member.guild.id,
       category: 'antinuke',
       bucket: 'botAdd',
+      actorId: audit.actorId ?? null,
       targetId: member.id,
       severity: 3,
       actionTaken: outcome,
-      details: { botUsername: member.user.username },
+      details: { botUsername: member.user.username, mode, forceAutoBan },
     });
     await sendSecurityAlertEmbed(member.guild, {
-      title: 'OPUS SECURITY INTEGRITY  ·  UNAPPROVED BOT BLOCKED',
+      title: 'OPUS SECURITY INTEGRITY  ·  UNAPPROVED BOT AUTO-BANNED',
       level: 3,
       description: [
         `**Bot:** <@${member.id}> (\`${member.id}\`)`,
-        `**Executor:** Unverified in audit log`,
-        `**Action:** \`${outcome}\``,
+        `**Invited by:** ${audit.actorId ? `<@${audit.actorId}> (\`${audit.actorId}\`)` : 'Unverified in audit log'}`,
+        `**Bot action:** \`${outcome}\``,
+        `**Staff action:** None (\`mode=${mode}\`, bot-only guard active)`,
       ].join('\n'),
     });
   }

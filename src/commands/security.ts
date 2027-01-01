@@ -136,6 +136,7 @@ export async function execute(interaction: ChatInputCommandInteraction<'cached'>
         quoteLine('Pending Reviews', `**${pendingIncidents}**`),
         quoteLine('Active Quarantines', `**${quarantines.length}**`),
         quoteLine('Whitelisted Users', `**${dynamicWhitelist.length}** dynamic · **${staticExempt.length}** config`),
+        quoteLine('Bot Auto-Ban', cfg.osi?.autoBanUnapprovedBots === true ? '`ON` (allows PE+ & trusted bots only)' : '`OFF`'),
         quoteLine('Verification', isVerifyEnabled(interaction.guildId) ? '`ON` (0 roles → verify → Member)' : '`OFF` (auto-Member on join)'),
       ].join('\n'),
       [

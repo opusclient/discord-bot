@@ -851,3 +851,41 @@ test('initializeAuthorityIntegrity deduplicates missing role_deleted incidents a
   const afterSecond = db.prepare("SELECT COUNT(*) AS n FROM authority_incidents WHERE guild_id=? AND target_id=? AND status='pending'").get(guild.id, goneRoleId).n;
   assert.equal(afterSecond, 1);
 });
+
+test('Standalone autoBanUnapprovedBots bans rogue bots even when OSI mode is off, allows PE+, and never quarantines staff', async () => {
+  clearAntiNukeWindows();
+  const prevSec = process.env.OPUS_SECURITY_MODE;
+  const prevAuth = process.env.OPUS_AUTHORITY_MODE;
+  const prevFlag = config.osi.autoBanUnapprovedBots;
+  process.env.OPUS_SECURITY_MODE = 'off';
+  process.env.OPUS_AUTHORITY_MODE = 'off';
+  config.osi.autoBanUnapprovedBots = true;
+
+  try {
+    const { guild, bans, addMember, setAudit } = createMockGuild();
+    const staffAdder = '510000000000000001';
+    const peAdder = '510000000000000002';
+    const rogue1 = '810000000000000001';
+    const rogue2 = '810000000000000002';
+    addMember(staffAdder, [config.roleBranches.manager], false);
+    addMember(peAdder, [config.roleBranches.principal], false);
+
+    // 1) PE adding a bot is allowed
+    const peBot = addMember(rogue1, [], true);
+    setAudit([{ id: 'pe-bot-add', action: AuditLogEvent.BotAdd, targetId: rogue1, executorId: peAdder, createdTimestamp: Date.now() }]);
+    assert.equal(await handleBotJoinSecurity(peBot, guild.client), false);
+    assert.equal(bans.length, 0);
+
+    // 2) Non-PE staff adding an unapproved bot -> bot is banned, staff is NOT quarantined
+    const staffBot = addMember(rogue2, [], true);
+    setAudit([{ id: 'staff-bot-add', action: AuditLogEvent.BotAdd, targetId: rogue2, executorId: staffAdder, createdTimestamp: Date.now() }]);
+    assert.equal(await handleBotJoinSecurity(staffBot, guild.client), true);
+    assert.equal(bans.some(b => b.id === rogue2), true);
+    assert.equal(isMemberQuarantined(guild.id, staffAdder), false);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM osi_quarantines WHERE guild_id=? AND user_id=?").get(guild.id, staffAdder).n, 0);
+  } finally {
+    process.env.OPUS_SECURITY_MODE = prevSec;
+    process.env.OPUS_AUTHORITY_MODE = prevAuth;
+    config.osi.autoBanUnapprovedBots = prevFlag;
+  }
+});
