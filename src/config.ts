@@ -73,6 +73,7 @@ const DEFAULT_GUILD_CONFIG = {
     autoRecoverChannels: true,
     guardChannelPermissions: true,
     autoBanUnapprovedBots: true,
+    enforceBuckets: [] as string[],
   },
   muteInternalCategoryIds: [] as string[],
   mutedBotCmdsChannelId: '',
@@ -253,6 +254,7 @@ function mergeGuildConfig(base: GuildConfig, raw?: GuildConfigPatch | null): Gui
       ...src.osi,
       trustedBotIds: src.osi?.trustedBotIds ?? [...base.osi.trustedBotIds],
       exemptExecutorIds: src.osi?.exemptExecutorIds ?? [...base.osi.exemptExecutorIds],
+      enforceBuckets: src.osi?.enforceBuckets ?? [...base.osi.enforceBuckets],
       thresholds: { ...base.osi.thresholds, ...src.osi?.thresholds },
     },
   };

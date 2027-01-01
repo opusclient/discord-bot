@@ -889,3 +889,36 @@ test('Standalone autoBanUnapprovedBots bans rogue bots even when OSI mode is off
     config.osi.autoBanUnapprovedBots = prevFlag;
   }
 });
+
+test('enforceBuckets enforces only high-confidence buckets while keeping staff-facing buckets alert-only', async () => {
+  clearAntiNukeWindows();
+  const prevBuckets = config.osi.enforceBuckets;
+  config.osi.enforceBuckets = ['botAdd', 'privilegeEscalation', 'guildTamper', 'memberPrune'];
+  try {
+    const { guild, addMember } = createMockGuild();
+    const staffActor = '520000000000000001';
+    const attacker = '520000000000000002';
+    addMember(staffActor, [config.roleBranches.manager], false);
+    addMember(attacker, [config.roleBranches.manager], false);
+
+    // channelDelete is alert-only -> staff is NOT quarantined even past threshold
+    for (let i = 0; i < 3; i++) {
+      await handleAuditLogSecurity(
+        { id: `eb-cd-${i}`, action: AuditLogEvent.ChannelDelete, executorId: staffActor, targetId: `ch-${i}`, createdTimestamp: Date.now() },
+        guild,
+        guild.client,
+      );
+    }
+    assert.equal(isMemberQuarantined(guild.id, staffActor), false);
+
+    // memberPrune IS in enforceBuckets -> attacker IS quarantined immediately
+    await handleAuditLogSecurity(
+      { id: 'eb-mp-1', action: AuditLogEvent.MemberPrune, executorId: attacker, targetId: guild.id, createdTimestamp: Date.now() },
+      guild,
+      guild.client,
+    );
+    assert.equal(isMemberQuarantined(guild.id, attacker), true);
+  } finally {
+    config.osi.enforceBuckets = prevBuckets;
+  }
+});

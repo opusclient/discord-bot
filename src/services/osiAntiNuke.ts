@@ -158,8 +158,15 @@ function buildQuarantineComponents(record: QuarantineRecord): Array<ActionRowBui
   ];
 }
 
+function isBucketEnforced(bucket: OsiBucket, guildId?: string | null): boolean {
+  if (osiMode() !== 'enforce') return false;
+  const list = getGuildConfig(guildId).osi?.enforceBuckets;
+  if (!Array.isArray(list) || list.length === 0) return true;
+  return list.includes(bucket);
+}
+
 async function cleanupBurstArtifacts(guild: Guild, bucket: OsiBucket, entries: WindowEntry[]): Promise<number> {
-  if (osiMode() !== 'enforce') return 0;
+  if (!isBucketEnforced(bucket, guild.id)) return 0;
   let cleaned = 0;
   const targets = [...new Set(entries.map(item => item.targetId).filter((id): id is string => Boolean(id)))];
   if (bucket === 'channelCreate') {
@@ -253,7 +260,7 @@ export async function quarantineExecutor(
     const botMember = guild.members.me ?? await guild.members.fetchMe().catch(() => null);
     const botHighest = botMember?.roles?.highest?.position ?? 0;
 
-    if (mode !== 'enforce') {
+    if (!isBucketEnforced(bucket, guild.id)) {
       recordOsiEvent({
         guildId: guild.id,
         category: 'antinuke',
@@ -261,13 +268,13 @@ export async function quarantineExecutor(
         actorId: executorId,
         severity,
         actionTaken: 'monitor_alert_only',
-        details: { reason, hitCount: hits.length },
+        details: { reason, hitCount: hits.length, mode },
       });
       await sendSecurityAlertEmbed(guild, {
         title: `OPUS SECURITY INTEGRITY  ·  ANTI-NUKE ALERT (${bucket})`,
         level: severity,
         description: [
-          `**Mode:** \`monitor\` (no quarantine applied)`,
+          `**Mode:** \`monitor\` (no quarantine applied for \`${bucket}\`)`,
           `**Executor:** <@${executorId}> (\`${executorId}\`)`,
           `**Trigger:** ${reason}`,
           `**Events in window:** ${hits.length || 1}`,
@@ -618,7 +625,7 @@ export async function handleAuditLogSecurity(entry: GuildAuditLogsEntry, guild: 
 
   const mapped = mapSimple[entry.action];
   if (mapped) {
-    if (entry.action === AuditLogEvent.RoleDelete && entry.targetId && mode === 'enforce') {
+    if (entry.action === AuditLogEvent.RoleDelete && entry.targetId && isBucketEnforced('roleDelete', guild.id)) {
       const restoredId = await tryRecreateDeletedRole(guild, entry.targetId);
       if (restoredId) {
         recordOsiEvent({
