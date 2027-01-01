@@ -257,17 +257,27 @@ test('Admin MCP enforces write gate, confirm, gradient fallback, hierarchy, bran
     /at or above bot highest role/,
   );
 
-  // Blocks renaming Manager into a name that would fail validateRoleBranchConfig
+  // Blocks renaming Manager into an unlisted alias that would fail validateRoleBranchConfig
   await assert.rejects(
     executeAdminMcpTool(client, 'update_role', {
       guildId: config.guildId,
       roleId: config.roleBranches.manager,
-      name: 'Community Manager',
+      name: 'Community Lead',
       reason: 'Should be blocked until alias exists',
       confirm: true,
     }, writeOpts),
     /roleBranchPolicy/,
   );
+
+  // Allows renaming Manager -> Community Manager now that the alias exists
+  const cmRes = await executeAdminMcpTool(client, 'update_role', {
+    guildId: config.guildId,
+    roleId: config.roleBranches.manager,
+    name: 'Community Manager',
+    reason: 'Rename to Community Manager',
+    confirm: true,
+  }, writeOpts);
+  assert.equal(cmRes.name, 'Community Manager');
 
   // set_role_positions moves allowed role and blocks >= botPos
   const posRes = await executeAdminMcpTool(client, 'set_role_positions', {
@@ -321,7 +331,7 @@ test('Admin MCP enforces write gate, confirm, gradient fallback, hierarchy, bran
   );
 
   const audit = await executeAdminMcpTool(client, 'audit_permissions', { guildId: config.guildId }, writeOpts);
-  assert.ok(audit.findings.some((f) => f.severity === 'high' && f.target === 'Manager'));
+  assert.ok(audit.findings.some((f) => f.severity === 'high' && f.target === 'Community Manager'));
   assert.ok(audit.findings.some((f) => f.severity === 'medium' && f.target === '@everyone'));
 
   assert.ok(getAdminAuditLog(10).length >= 5);

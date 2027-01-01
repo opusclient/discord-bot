@@ -517,7 +517,7 @@ export async function ensureTicketCategory(guild: Guild, type: TicketTypeInfo, {
   if (cfg.serverManagedByOpusManager) {
     const configuredId = cfg.tickets?.typeCategoryIds?.[type.key];
     if (!configuredId) {
-      throw new Error('Ticket category not configured for ' + type.key + '. Configure the category via Opus Manager.');
+      throw new Error('Ticket category not configured for ' + type.key + '. Configure the category via Opus System Admin MCP.');
     }
     const configuredCategory = await guild.channels.fetch(configuredId).catch(() => null);
     if (!configuredCategory || configuredCategory.type !== ChannelType.GuildCategory) {

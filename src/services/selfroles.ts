@@ -35,7 +35,7 @@ const BUTTON_STYLES = new Set(['Primary', 'Secondary', 'Success', 'Danger']);
 
 const isProtectedRole = (role: Role, guildId?: string | null): boolean => {
   const cfg = getGuildConfig(guildId ?? role.guild?.id);
-  return isDevelopmentAccessRole(role, cfg.guildId) || [cfg.verifiedRoleId, cfg.unlinkedRoleId, cfg.linkedRoleId, cfg.muteRoleId, cfg.modRoleId, cfg.botPermsRoleId, cfg.botRoleId, cfg.botsRoleId, cfg.staffManagementRoleId, cfg.developmentManagementRoleId, cfg.staffPingRoleId, ...(cfg.protectedRoleIds ?? [])].filter(Boolean).includes(role.id) || ['Verified', 'Unlinked', 'Linked', 'Muted', 'Owner', 'Developer', 'Artist', 'Tester', 'Beta Tester', 'Admin', 'Manager', 'Staff', 'Moderator', 'Support'].includes(role.name);
+  return isDevelopmentAccessRole(role, cfg.guildId) || [cfg.verifiedRoleId, cfg.unlinkedRoleId, cfg.linkedRoleId, cfg.muteRoleId, cfg.modRoleId, cfg.botPermsRoleId, cfg.botRoleId, cfg.botsRoleId, cfg.staffManagementRoleId, cfg.developmentManagementRoleId, cfg.staffPingRoleId, ...(cfg.protectedRoleIds ?? [])].filter(Boolean).includes(role.id) || ['Verified', 'Unlinked', 'Linked', 'Muted', 'Owner', 'Developer', 'Artist', 'Tester', 'Beta Tester', 'Admin', 'Administrator', 'Manager', 'Community Manager', 'Advisor', 'Staff', 'Moderator', 'Support'].includes(role.name);
 };
 
 // Self roles are enabled once a channel is configured and at least one entry has a roleId.

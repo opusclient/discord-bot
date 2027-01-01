@@ -64,7 +64,7 @@ const groups = {
     {
       heading: 'CUSTOM COLORS',
       title: 'Custom Role Management',
-      description: 'Create, list and delete managed color roles. Founder and Manager only.',
+      description: 'Create, list and delete managed color roles. Founder and Community Manager only.',
       commands: ['/customrole create', '/customrole delete', '/customrole list']
     },
     {

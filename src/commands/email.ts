@@ -135,7 +135,7 @@ async function handlePersonalSubcommand(interaction: ChatInputCommandInteraction
         withVisibility(
           infoPayload(
             'No Team Email Assigned',
-            'You do not have an `@opusclient.com` address assigned yet. Contact Founder, Manager, or Principal Engineer to request one.',
+            'You do not have an `@opusclient.com` address assigned yet. Contact Founder, Community Manager, or Principal Engineer to request one.',
           ),
           MessageFlags.Ephemeral,
         ) as Parameters<typeof interaction.editReply>[0],
@@ -189,7 +189,7 @@ export async function execute(interaction: ChatInputCommandInteraction<'cached'>
     await interaction.editReply(
       withVisibility(
         errorPayload(
-          'Email management commands are restricted to **Founder**, **Manager**, and **Principal Engineer**.',
+          'Email management commands are restricted to **Founder**, **Community Manager**, and **Principal Engineer**.',
         ),
         extraFlags,
       ) as Parameters<typeof interaction.editReply>[0],

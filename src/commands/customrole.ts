@@ -57,7 +57,7 @@ export async function execute(interaction: ChatInputCommandInteraction<'cached'>
   const replyErr = (text: string) => interaction.editReply(withVisibility(errorPayload(text), extraFlags));
   await interaction.deferReply({ flags: extraFlags });
   if (!isManagerPlus(interaction)) {
-    return replyErr('Only Founder or Manager can manage custom color roles.');
+    return replyErr('Only Founder or Community Manager can manage custom color roles.');
   }
 
   const mode = interaction.options.getSubcommand();

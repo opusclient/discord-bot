@@ -51,7 +51,7 @@ export async function ensureVerifyChannel(guild: Guild, { reason = 'Verify chann
     const pool = (await guild.channels.fetch().catch(() => null)) ?? guild.channels.cache;
     channel = [...pool.values()].find((c) => c?.isTextBased() && c.name.toLowerCase() === name.toLowerCase()) ?? null;
   }
-  if (!channel && cfg.serverManagedByOpusManager) throw new Error('Verify channel must be configured by Opus Manager');
+  if (!channel && cfg.serverManagedByOpusManager) throw new Error('Verify channel must be configured via Opus System Admin MCP');
   if (!channel) {
     channel = await guild.channels.create({ name, type: ChannelType.GuildText, reason });
     console.log(`[verify] Created the "#${channel.name}" channel (${channel.id}).`);

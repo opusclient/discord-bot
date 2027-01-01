@@ -97,7 +97,7 @@ export async function runInstall(client: Client, guild: Guild): Promise<SetupRes
       label: 'Server configuration',
       status: 'OK',
       detail: cfg.serverManagedByOpusManager
-        ? 'Opus Manager manages guild roles, categories, channels and permissions.'
+        ? 'Opus System Admin MCP manages guild roles, categories, channels and permissions.'
         : 'Managed directly inside this guild configuration.',
     },
   ];

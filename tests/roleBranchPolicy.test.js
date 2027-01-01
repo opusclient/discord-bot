@@ -390,4 +390,10 @@ test('optional fourth specialty (Client Developer) follows specialty policy and 
     [staffPing, { id: staffPing, name: 'Staff', managed: false }],
   ]);
   assert.equal(validateRoleBranchConfig(mockRoles, policy4), true);
+
+  mockRoles.set(manager, { id: manager, name: 'Community Manager', managed: false });
+  assert.equal(validateRoleBranchConfig(mockRoles, policy4), true);
+
+  mockRoles.set(manager, { id: manager, name: 'Random Manager', managed: false });
+  assert.throws(() => validateRoleBranchConfig(mockRoles, policy4), /Community Manager/);
 });

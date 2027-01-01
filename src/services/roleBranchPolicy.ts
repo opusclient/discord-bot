@@ -315,7 +315,7 @@ export function validateRoleBranchConfig(roles: ReadonlyMap<string, { id: string
   const cfg = getGuildConfig(guildId);
   const wanted: Array<[string, string, string[]?]> = [
     ['Founder', policy.founder],
-    ['Manager', policy.manager],
+    ['Community Manager', policy.manager, ['Community Manager', 'Manager']],
     ['Administrator', policy.staff[2], ['Administrator', 'Adminstrator']],
     ['Moderator', policy.staff[3]],
     ['Support', policy.staff[4]],

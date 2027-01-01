@@ -81,7 +81,7 @@ updateFileConfig(
       punishmentChannelId: hqChannels.punishment,
     },
     osi: {
-      trustedBotIds: ['1567863507775397908', '1567844942599168121'],
+      trustedBotIds: ['1567863507775397908'],
       exemptExecutorIds: [],
       windowSeconds: 15,
       autoRecoverChannels: true,

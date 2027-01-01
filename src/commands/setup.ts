@@ -8,7 +8,7 @@ import { ensureBotPermissions, ensureBotController } from '../utils/permissions.
 
 export const data = new SlashCommandBuilder()
   .setName('setup')
-  .setDescription('Inspect setup ownership; managed servers are configured through Opus Manager');
+  .setDescription('Inspect setup ownership; managed servers are configured through Opus System Admin MCP');
 
 export async function execute(interaction: ChatInputCommandInteraction<'cached'>, client: Client) {
   const extraFlags = visibilityFlags(interaction);
@@ -21,7 +21,7 @@ export async function execute(interaction: ChatInputCommandInteraction<'cached'>
   if (cfg.serverManagedByOpusManager) {
     await interaction.editReply(withVisibility(
       successPayload(
-        'Server roles, categories and permissions are managed by Opus Manager.\nUse `/install` to refresh Opus System panels without changing server permissions.',
+        'Server roles, categories and permissions are managed by Opus System Admin MCP.\nUse `/install` to refresh Opus System panels without changing server permissions.',
         'Server configuration is externally managed',
       ),
       extraFlags,

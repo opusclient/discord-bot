@@ -14,7 +14,7 @@ const ids = (guildId?: string | null) => {
 export async function getAccountRoles(guild: Guild): Promise<{ verified: Role; unlinked: Role; linked: Role }> {
   const keys = ids(guild.id);
   if (!keys.verified || !keys.unlinked || !keys.linked) {
-    throw new Error('Verified, Unlinked and Linked roles must be configured by Opus Manager.');
+    throw new Error('Verified, Unlinked and Linked roles must be configured via Opus System Admin MCP.');
   }
   if (new Set(Object.values(keys)).size !== 3) {
     throw new Error('Account status roles must have distinct IDs.');

@@ -10,7 +10,7 @@ export const data = new SlashCommandBuilder()
 export async function execute(interaction: ChatInputCommandInteraction<'cached'>) {
   if (!canDictate(interaction)) {
     await interaction.reply({
-      content: 'Only Administrator, Manager, or Founder can use /dictate.',
+      content: 'Only Administrator, Community Manager, or Founder can use /dictate.',
       flags: MessageFlags.Ephemeral
     });
     return;
