@@ -779,6 +779,7 @@ test('Dynamic OSI whitelist enforces scopes, TTL expiry, quarantine override, an
   assert.ok(subNames.includes('whitelist-add'));
   assert.ok(subNames.includes('whitelist-remove'));
   assert.ok(subNames.includes('whitelist-list'));
+  assert.ok(subNames.includes('verify-mode'));
 
   const replies = [];
   const makeInteraction = (userId, sub, opts = {}) => ({

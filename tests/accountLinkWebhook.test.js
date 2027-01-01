@@ -16,10 +16,13 @@ const { startAccountLinkWebhook } = await import('../src/services/accountLinkWeb
 const { db } = await import('../src/db.js');
 
 test('signed account-link events are validated, idempotent and ordered', async () => {
-  const held = new Set([config.verifiedRoleId, config.unlinkedRoleId]);
+  const originalUnlinked = config.unlinkedRoleId;
+  const originalName = config.verifiedRoleName;
+  config.unlinkedRoleId = '';
+  config.verifiedRoleName = 'Member';
+  const held = new Set([config.verifiedRoleId]);
   const roles = new Map([
-    [config.verifiedRoleId, {id: config.verifiedRoleId, name: 'Verified', managed: false}],
-    [config.unlinkedRoleId, {id: config.unlinkedRoleId, name: 'Unlinked', managed: false}],
+    [config.verifiedRoleId, {id: config.verifiedRoleId, name: 'Member', managed: false}],
     [config.linkedRoleId, {id: config.linkedRoleId, name: 'Linked', managed: false}]
   ]);
   const assigned = new Map([...held].map(id => [id, roles.get(id)]));
@@ -62,13 +65,14 @@ test('signed account-link events are validated, idempotent and ordered', async (
     assert.equal(held.has(config.linkedRoleId),false);
     assert.equal((await send(event)).status,204);
     assert.equal(held.has(config.linkedRoleId),true);
-    assert.equal(held.has(config.unlinkedRoleId),false);
     assert.equal((await send(event)).status,409);
     assert.equal((await send({...event,linked:false,eventId:'signed-unlink-0002',timestamp:time-1})).status,409);
     assert.equal((await send({...event,linked:false,eventId:'signed-unlink-0003',timestamp:time+1})).status,204);
-    assert.equal(held.has(config.unlinkedRoleId),true);
+    assert.equal(held.has(config.verifiedRoleId),true);
     assert.equal(held.has(config.linkedRoleId),false);
   } finally {
+    config.unlinkedRoleId = originalUnlinked;
+    config.verifiedRoleName = originalName;
     await new Promise((resolve,reject)=>server.close(error=>error?reject(error):resolve()));
     db.close();
     rmSync(dir,{recursive:true,force:true});

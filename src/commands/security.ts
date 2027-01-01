@@ -17,6 +17,7 @@ import {
 import type { OsiWhitelistScope } from '../services/osiCore.js';
 import { restoreMissingStructure, snapshotAllGuildStructure, structureStats } from '../services/osiStructure.js';
 import { acceptCurrentAuthorityBaseline } from '../services/roleIntegrity.js';
+import { isVerifyEnabled, setVerificationEnabled } from '../services/verify.js';
 import { buildV2Payload, errorPayload, quoteLine, successPayload, withVisibility } from '../utils/embeds.js';
 import { visibilityFlags } from '../utils/visibility.js';
 
@@ -91,6 +92,13 @@ export const data = new SlashCommandBuilder()
     s
       .setName('whitelist-list')
       .setDescription('List static and dynamic OSI whitelisted users')
+  )
+  .addSubcommand(s =>
+    s
+      .setName('verify-mode')
+      .setDescription('Turn member verification ON (0 roles until verified -> Member) or OFF (auto-assign Member)')
+      .addBooleanOption(o => o.setName('enabled').setDescription('true = require Verify button; false = auto-assign Member on join').setRequired(true))
+      .addBooleanOption(o => o.setName('apply_existing').setDescription('When turning OFF, also grant Member to existing unverified humans'))
   );
 
 export async function execute(interaction: ChatInputCommandInteraction<'cached'>): Promise<void> {
@@ -128,6 +136,7 @@ export async function execute(interaction: ChatInputCommandInteraction<'cached'>
         quoteLine('Pending Reviews', `**${pendingIncidents}**`),
         quoteLine('Active Quarantines', `**${quarantines.length}**`),
         quoteLine('Whitelisted Users', `**${dynamicWhitelist.length}** dynamic · **${staticExempt.length}** config`),
+        quoteLine('Verification', isVerifyEnabled(interaction.guildId) ? '`ON` (0 roles → verify → Member)' : '`OFF` (auto-Member on join)'),
       ].join('\n'),
       [
         '**Trusted Baselines**',
@@ -354,5 +363,49 @@ export async function execute(interaction: ChatInputCommandInteraction<'cached'>
       blocks,
       footer: 'Owner-only · Active quarantines always override whitelist exemptions',
     }), flags) as Parameters<typeof interaction.editReply>[0]);
+    return;
+  }
+
+  if (sub === 'verify-mode') {
+    const enabled = interaction.options.getBoolean('enabled', true);
+    const applyExisting = interaction.options.getBoolean('apply_existing') ?? false;
+    try {
+      const outcome = await setVerificationEnabled(interaction.guild, enabled, { applyExisting });
+      const memberRoleName = getGuildConfig(interaction.guildId).verifiedRoleName || 'Member';
+      recordOsiEvent({
+        guildId: interaction.guildId,
+        category: 'verification',
+        bucket: 'verifyMode',
+        actorId: interaction.user.id,
+        targetId: interaction.guildId,
+        severity: 2,
+        actionTaken: enabled ? 'verify_enabled' : 'verify_disabled',
+        details: outcome,
+      });
+      await sendSecurityAlertEmbed(interaction.guild, {
+        title: enabled ? 'OPUS SECURITY INTEGRITY  ·  VERIFICATION ENABLED' : 'OPUS SECURITY INTEGRITY  ·  VERIFICATION DISABLED',
+        level: enabled ? 2 : 3,
+        description: enabled
+          ? `**By:** <@${interaction.user.id}>\nNew joins receive **0 roles** until clicking Verify (grants **${memberRoleName}**).\nPanel refreshed: \`${outcome.panelRefreshed}\``
+          : `**By:** <@${interaction.user.id}>\nNew joins automatically receive **${memberRoleName}** without verification.` +
+            (applyExisting ? `\nExisting unverified granted: **${outcome.grantedExisting}** (failed: **${outcome.failedExisting}**)` : ''),
+      });
+      await interaction.editReply(withVisibility(
+        successPayload(
+          enabled
+            ? `Verification is now **ON**.\nNew members join with **0 roles** and unlock access after clicking Verify (**${memberRoleName}**).` +
+              (outcome.panelRefreshed ? '\nVerification panel refreshed.' : '')
+            : `Verification is now **OFF**.\nNew members automatically receive **${memberRoleName}** on join.` +
+              (applyExisting ? `\nGranted **${memberRoleName}** to **${outcome.grantedExisting}** existing member(s)` + (outcome.failedExisting ? ` (${outcome.failedExisting} failed).` : '.') : ''),
+          enabled ? 'Verification enabled' : 'Verification disabled',
+        ),
+        flags,
+      ) as Parameters<typeof interaction.editReply>[0]);
+    } catch (error) {
+      await interaction.editReply(withVisibility(
+        errorPayload(error instanceof Error ? error.message : String(error)),
+        flags,
+      ) as Parameters<typeof interaction.editReply>[0]);
+    }
   }
 }

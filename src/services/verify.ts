@@ -11,6 +11,7 @@ import { COLORS } from '../constants.js';
 import { getInstallMessage, listTicketChannelIds, listVoiceChannelIds, setInstallMessage } from '../db.js';
 import { baseEmbed } from '../utils/embeds.js';
 import { completeVerification } from './accountRoles.js';
+import { withAuthorizedRoleMutation } from './roleIntegrity.js';
 
 export const VERIFY_MESSAGE_KEY = 'verify';
 export const VERIFY_BUTTON_ID = 'verify_button';
@@ -76,7 +77,8 @@ export function buildVerifyPayload(guild: Guild): { components: ContainerBuilder
     '1. Review ' + rulesLink + '.\n' +
     '2. Press the button below to verify.\n' +
     '3. Access community discussions, support and bug reports.';
-  const footer = '-# By verifying, you agree to follow the server rules. Your account will receive Verified and Unlinked roles.';
+  const memberRoleName = getGuildConfig(guild.id).verifiedRoleName || 'Member';
+  const footer = `-# By verifying, you agree to follow the server rules. Your account will receive the ${memberRoleName} role.`;
 
   const container = new ContainerBuilder().setAccentColor(0x5865f2);
   if (iconUrl) {
@@ -246,9 +248,20 @@ export async function verifyMember(interaction: ButtonInteraction | ChatInputCom
     guild = interaction.client.guilds.cache.get(configuredGuildIds()[0] ?? '') ?? null;
     member = guild ? await guild.members.fetch(interaction.user.id).catch(() => null) : null;
   }
-  if (!isVerifyEnabled(guild?.id)) return { error: 'Verification is not configured yet.' };
   if (!guild) return { error: 'Configured Discord server is unavailable.' };
   if (!member) return { error: 'You are no longer a member of the server.' };
+  const cfg = getGuildConfig(guild.id);
+  if (!isVerifyEnabled(guild.id)) {
+    if (cfg.verifiedRoleId && !cfg.onboarding?.waitingChannelId) {
+      try {
+        return await completeVerification(member);
+      } catch (error) {
+        console.error('[verify] Verification role update failed:', (error instanceof Error ? error.message : String(error)));
+        return { error: 'Could not complete verification. Please contact support.' };
+      }
+    }
+    return { error: 'Verification is currently disabled.' };
+  }
   try {
     return await completeVerification(member);
   } catch (error) {
@@ -362,4 +375,48 @@ export async function liftVerifyGate(guild: Guild, reason: string = 'Lift the ve
     }
   }
   return { ok, failed };
+}
+
+export async function setVerificationEnabled(
+  guild: Guild,
+  enabled: boolean,
+  { applyExisting = false }: { applyExisting?: boolean } = {},
+): Promise<{ enabled: boolean; grantedExisting: number; failedExisting: number; panelRefreshed: boolean }> {
+  const cfg = getGuildConfig(guild.id);
+  if (cfg.onboarding?.waitingChannelId) {
+    throw new Error('This server uses onboarding waiting-room instead of member verification.');
+  }
+  if (enabled && !cfg.verify?.channelId) {
+    throw new Error('Cannot enable verification because verify.channelId is not configured.');
+  }
+  updateFileConfig({ verify: { enabled } }, guild.id);
+  let panelRefreshed = false;
+  if (enabled) {
+    const msg = await refreshVerifyMessage(guild.client, guild.id).catch(() => null);
+    panelRefreshed = Boolean(msg);
+  }
+  let grantedExisting = 0;
+  let failedExisting = 0;
+  if (!enabled && applyExisting && cfg.verifiedRoleId) {
+    const role = guild.roles.cache.get(cfg.verifiedRoleId)
+      ?? (await guild.roles.fetch(cfg.verifiedRoleId).catch(() => null));
+    if (!role || role.managed) {
+      throw new Error('Configured Member role is unavailable or managed.');
+    }
+    const members = await guild.members.fetch().catch(() => guild.members.cache);
+    for (const member of members.values()) {
+      if (member.user?.bot || member.roles.cache.has(role.id)) continue;
+      try {
+        await withAuthorizedRoleMutation(member, {
+          action: 'add',
+          roles: role,
+          reason: `Auto-assigned ${role.name} role (verification disabled)`,
+        });
+        grantedExisting += 1;
+      } catch {
+        failedExisting += 1;
+      }
+    }
+  }
+  return { enabled, grantedExisting, failedExisting, panelRefreshed };
 }

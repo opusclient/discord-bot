@@ -249,7 +249,7 @@ async function deliverPending(client: Client): Promise<void> {
   const everyone = channel.permissionsFor?.(guild.roles.everyone);
   const verified = channel.permissionsFor?.(config.verifiedRoleId);
   if (everyone?.has(PermissionFlagsBits.ViewChannel) || verified?.has(PermissionFlagsBits.ViewChannel)) {
-    throw new Error('Overlay event channel must be restricted from @everyone and Verified members');
+    throw new Error('Overlay event channel must be restricted from @everyone and Member roles');
   }
   for (const row of statement.pending.all()) {
     const event = JSON.parse(String(row.payload)) as OverlayEvent;

@@ -25,6 +25,7 @@ test('verification panel uses Components V2 with a single prominent action', () 
   assert.equal(button.style, ButtonStyle.Primary);
   assert.equal(button.label, 'Verify & Continue');
   assert.ok(container.components.some(component => component.type === 10 && component.content.includes('<#1566418277423513670>')));
+  assert.ok(!JSON.stringify(container).includes('Unlinked'));
 });
 
 test('verification panel without a server icon remains valid', () => {

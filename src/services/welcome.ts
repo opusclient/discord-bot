@@ -14,7 +14,7 @@ export function buildWelcomeCard(member: GuildMember, { verifyChannelName = null
   const verifyEnabled = isVerifyEnabled(member.guild?.id);
   const roleLine = verifyEnabled
     ? `Status   · Awaiting verification (press Verify in #${verifyChannelName || cfg.verify?.channelName || 'verify'})`
-    : `Role     · ${cfg.verifiedRoleName || 'Verified'} (auto-assigned)`;
+    : `Role     · ${cfg.verifiedRoleName || 'Member'} (auto-assigned)`;
   // With verification enabled the card points newcomers at the verify channel.
   const verifyLine = verifyEnabled && cfg.verify?.channelId
     ? `<#${cfg.verify.channelId}> is where you complete verification to unlock Opus community and product channels.`

@@ -9,6 +9,7 @@ import { getActiveCases, setCaseStatus } from '../db.js';
 import { ensureMuteRole, isMemberTimedOut } from '../services/mutes.js';
 import { sendModLog } from '../services/log.js';
 import { sendPunishmentDm } from '../services/notify.js';
+import { autoGrantMemberIfVerifyOff } from '../services/accountRoles.js';
 import { isVerifyEnabled, sendVerifyNotification } from '../services/verify.js';
 import { sendPunishmentArrival, sendWelcome } from '../services/welcome.js';
 import { buildAuditEmbed } from '../utils/embeds.js';
@@ -30,8 +31,8 @@ function liveCases(cases: CaseRecord[]): CaseRecord[] {
   });
 }
 
-// Bots get the Bots role on join. Humans get the Member role from the Verify button
-// in the verify channel; without verification configured it is still auto-assigned.
+// Bots get the Bots role on join. When verification is ON, humans receive NO roles
+// until verifying (granted Member); when OFF, humans automatically receive Member.
 export async function execute(member: ClientEvents['guildMemberAdd'][0], client: Client) {
   if (!isConfiguredGuildId(member.guild.id)) return;
   registerAuthorityMemberJoin(member);
@@ -165,13 +166,25 @@ export async function execute(member: ClientEvents['guildMemberAdd'][0], client:
     }
 
     if (muteReapplied || timeoutReapplied) {
-      await sendVerifyNotification(member);
+      if (isVerifyEnabled(member.guild.id)) {
+        await sendVerifyNotification(member);
+      } else {
+        await autoGrantMemberIfVerifyOff(member).catch((err) =>
+          console.error('[verify] Auto-assign Member failed:', member.id, err instanceof Error ? err.message : String(err)),
+        );
+      }
       return;
     }
 
     // Enforcement could not be re-applied - fall back to a normal rejoin.
     await sendWelcome(member);
-    await sendVerifyNotification(member);
+    if (isVerifyEnabled(member.guild.id)) {
+      await sendVerifyNotification(member);
+    } else {
+      await autoGrantMemberIfVerifyOff(member).catch((err) =>
+        console.error('[verify] Auto-assign Member failed:', member.id, err instanceof Error ? err.message : String(err)),
+      );
+    }
     return;
   }
 
@@ -186,5 +199,11 @@ export async function execute(member: ClientEvents['guildMemberAdd'][0], client:
     );
   }
   await sendWelcome(member);
-  await sendVerifyNotification(member);
+  if (isVerifyEnabled(member.guild.id)) {
+    await sendVerifyNotification(member);
+  } else {
+    await autoGrantMemberIfVerifyOff(member).catch((err) =>
+      console.error('[verify] Auto-assign Member failed:', member.id, err instanceof Error ? err.message : String(err)),
+    );
+  }
 }
