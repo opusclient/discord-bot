@@ -25,7 +25,7 @@ assert.deepEqual(compiled, backend.map(file => file.replace(/^src\//, 'dist/').r
 const browser = inventory('web/dictate', '.ts');
 const browserCompiled = inventory('dist-web/dictate', '.js');
 assert.deepEqual(browserCompiled, browser.map(file => file.replace(/^web\/dictate\//, 'dist-web/dictate/').replace(/\.ts$/, '.js')));
-assert.equal(backend.length, 131);
+assert.equal(backend.length, 134);
 assert.equal(browser.length, 2);
 assert.equal(backend.filter(file => file.startsWith('src/commands/')).length, 31);
 assert.equal(backend.filter(file => file.startsWith('src/events/')).length, 21);

@@ -14,10 +14,10 @@ Opus System is a single-process modular monolith. These areas identify business 
 | Email | `cloudflareEmail.ts`, `emailService.ts`, `emailUi.ts` | /email |
 | Communications | `dictate.ts`, `dictateWeb.ts`, `web/dictate/` | /dictate |
 | Auditing | `auditlog.ts`, `guildAuditEvents.ts`, `logIntegrity.ts`, `logIntegrityStore.ts` | Gateway events |
-| Integrations | `overlayBridge.ts` and `accountLinkWebhook.ts` | Optional bridges |
+| Integrations | `overlayBridge.ts`, `accountLinkWebhook.ts`, `adminMcp.ts`, `adminMcpServer.ts`, `adminCli.ts` | Optional bridges & Admin MCP (`docs/ADMIN_MCP.md`) |
 | Operations | `install.ts`, `restart.ts`, `slashSync.ts` | /help, /install, /setup, /uninstall, /restart |
 
-All **28 slash commands** are loaded from the compiled `dist/commands/` directory. Commands must have unique names and valid execution functions. Gateway events are loaded separately from `dist/events/`.
+All **31 slash commands** are loaded from the compiled `dist/commands/` directory. Commands must have unique names and valid execution functions. Gateway events are loaded separately from `dist/events/`.
 
 ## Conventions
 

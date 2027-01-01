@@ -11,6 +11,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json && tsc -p tsconfig.web.json && node scripts/sync-web-assets.mjs",
     "start": "node --env-file=.env dist/index.js",
+    "admin": "node --env-file=.env dist/adminCli.js",
     "dev": "node --watch --env-file=.env dist/index.js",
     "deploy": "node --env-file=.env dist/deploy-commands.js",
     "ids": "node --env-file=.env scripts/list-ids.js",

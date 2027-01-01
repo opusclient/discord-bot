@@ -11,3 +11,5 @@ Independently run `hostname -s` on the actual destination and require the exact 
 `npm run deploy` registers guild slash commands with Discord; it is not an infrastructure deployment. Use it only after confirming application identity and the intended production server.
 
 TypeScript source policy: maintain only root `src/*.ts` and `web/dictate/*.ts`. the previous JavaScript source has been deleted, and `dist/` is generated. Run `npm run verify` before commits. Never spawn a duplicate Discord bot or mutate slash commands during source normalization.
+
+Admin MCP & CLI (`opus-manager` merged): use `docs/ADMIN_MCP.md` (`http://127.0.0.1:8792/mcp` and `npm run admin -- ...` on `nbi-edge-01`) to read or manage roles/channels/overwrites/role-sync across both whitelisted guilds (`1566400594267213887` Main and `1579372027435814962` HQ). Do not start `opus-manager.service` or `opus-manager-presence.service`, and do not require Chrome extensions for Discord administration.

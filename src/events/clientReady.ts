@@ -27,6 +27,7 @@ import { syncGuildSlashCommands } from '../services/slashSync.js';
 import { inviteTracker } from '../services/inviteTracker.js';
 import { initializeLogIntegrity, startLogIntegrityMonitoring } from '../services/logIntegrity.js';
 import { startDictateWebServer } from '../services/dictateWeb.js';
+import { startAdminMcpServer } from '../services/adminMcpServer.js';
 
 export const name = Events.ClientReady;
 export const once = true;
@@ -48,6 +49,7 @@ export async function execute(client: Client) {
     console.error('[log-integrity] Initialization failed:', error.message));
   startLogIntegrityMonitoring(client);
   startDictateWebServer(client);
+  startAdminMcpServer(client);
   let hasActiveGuild = false;
   for (const guildId of guildIds) {
     const targetGuild = client.guilds.cache.get(guildId);
