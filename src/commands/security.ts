@@ -3,7 +3,18 @@ import type { ChatInputCommandInteraction } from 'discord.js';
 import { getGuildConfig } from '../config.js';
 import { db } from '../db.js';
 import { getActiveQuarantine, listActiveQuarantines, releaseQuarantine } from '../services/osiAntiNuke.js';
-import { getAlertChannelId, isTrustedSupremeAuthority, osiMode } from '../services/osiCore.js';
+import {
+  getAlertChannelId,
+  isTrustedSupremeAuthority,
+  listOsiWhitelistActors,
+  osiMode,
+  parseWhitelistDurationMs,
+  recordOsiEvent,
+  removeOsiWhitelistActor,
+  sendSecurityAlertEmbed,
+  upsertOsiWhitelistActor,
+} from '../services/osiCore.js';
+import type { OsiWhitelistScope } from '../services/osiCore.js';
 import { restoreMissingStructure, snapshotAllGuildStructure, structureStats } from '../services/osiStructure.js';
 import { acceptCurrentAuthorityBaseline } from '../services/roleIntegrity.js';
 import { buildV2Payload, errorPayload, quoteLine, successPayload, withVisibility } from '../utils/embeds.js';
@@ -35,6 +46,51 @@ export const data = new SlashCommandBuilder()
       .setName('restore')
       .setDescription('Inspect or recreate missing persistent server categories and channels from snapshot')
       .addBooleanOption(o => o.setName('apply').setDescription('Actually recreate missing channels (default: preview only)'))
+  )
+  .addSubcommand(s =>
+    s
+      .setName('whitelist-add')
+      .setDescription('Allow a trusted user to perform OSI-monitored actions without alerts or auto-revert')
+      .addUserOption(o => o.setName('user').setDescription('User to whitelist').setRequired(true))
+      .addStringOption(o =>
+        o
+          .setName('scope')
+          .setDescription('Allowed action scope (default: all)')
+          .addChoices(
+            { name: 'All OSI checks', value: 'all' },
+            { name: 'Roles (create/edit/delete)', value: 'roles' },
+            { name: 'Channels & overwrites', value: 'channels' },
+            { name: 'Member role changes', value: 'members' },
+            { name: 'Protected log deletion', value: 'logs' },
+            { name: 'Anti-nuke actions (kick/ban/webhook/bot)', value: 'antinuke' },
+          )
+      )
+      .addStringOption(o =>
+        o
+          .setName('duration')
+          .setDescription('How long this exemption remains active (default: permanent)')
+          .addChoices(
+            { name: '15 minutes', value: '15m' },
+            { name: '1 hour', value: '1h' },
+            { name: '6 hours', value: '6h' },
+            { name: '24 hours', value: '24h' },
+            { name: '7 days', value: '7d' },
+            { name: 'Permanent', value: 'permanent' },
+          )
+      )
+      .addStringOption(o => o.setName('reason').setDescription('Audit reason').setMaxLength(300))
+  )
+  .addSubcommand(s =>
+    s
+      .setName('whitelist-remove')
+      .setDescription('Revoke a dynamic OSI user whitelist exemption')
+      .addUserOption(o => o.setName('user').setDescription('User to remove from whitelist').setRequired(true))
+      .addStringOption(o => o.setName('reason').setDescription('Audit reason').setMaxLength(300))
+  )
+  .addSubcommand(s =>
+    s
+      .setName('whitelist-list')
+      .setDescription('List static and dynamic OSI whitelisted users')
   );
 
 export async function execute(interaction: ChatInputCommandInteraction<'cached'>): Promise<void> {
@@ -60,6 +116,8 @@ export async function execute(interaction: ChatInputCommandInteraction<'cached'>
     const quarantines = listActiveQuarantines(interaction.guildId);
     const cfg = getGuildConfig(interaction.guildId);
     const trustedBots = cfg.osi?.trustedBotIds ?? [];
+    const staticExempt = cfg.osi?.exemptExecutorIds ?? [];
+    const dynamicWhitelist = listOsiWhitelistActors(interaction.guildId);
     const alertId = getAlertChannelId(interaction.guildId);
 
     const blocks = [
@@ -69,6 +127,7 @@ export async function execute(interaction: ChatInputCommandInteraction<'cached'>
         quoteLine('Alert Channel', alertId ? `<#${alertId}>` : 'Not initialized'),
         quoteLine('Pending Reviews', `**${pendingIncidents}**`),
         quoteLine('Active Quarantines', `**${quarantines.length}**`),
+        quoteLine('Whitelisted Users', `**${dynamicWhitelist.length}** dynamic · **${staticExempt.length}** config`),
       ].join('\n'),
       [
         '**Trusted Baselines**',
@@ -170,5 +229,130 @@ export async function execute(interaction: ChatInputCommandInteraction<'cached'>
       successPayload(summary, apply ? 'OSI structure recovery completed' : 'OSI structure recovery preview'),
       flags
     ) as Parameters<typeof interaction.editReply>[0]);
+    return;
+  }
+
+  if (sub === 'whitelist-add') {
+    const user = interaction.options.getUser('user', true);
+    if (user.bot) {
+      await interaction.editReply(withVisibility(
+        errorPayload('Bots cannot be added to user whitelist. Manage bots via `osi.trustedBotIds` in `config.json`.'),
+        flags
+      ) as Parameters<typeof interaction.editReply>[0]);
+      return;
+    }
+    const scope = (interaction.options.getString('scope') ?? 'all') as OsiWhitelistScope;
+    const duration = interaction.options.getString('duration') ?? 'permanent';
+    const reason = interaction.options.getString('reason')?.trim() || 'Whitelisted by Server Owner';
+    const ttlMs = parseWhitelistDurationMs(duration);
+    const expiresAt = ttlMs === null ? null : Date.now() + ttlMs;
+    const record = upsertOsiWhitelistActor({
+      guildId: interaction.guildId,
+      userId: user.id,
+      scopes: [scope],
+      reason,
+      addedBy: interaction.user.id,
+      expiresAt,
+    });
+    recordOsiEvent({
+      guildId: interaction.guildId,
+      category: 'whitelist',
+      bucket: scope,
+      actorId: interaction.user.id,
+      targetId: user.id,
+      severity: 2,
+      actionTaken: 'whitelist_added',
+      details: { scopes: record.scopes, duration, expiresAt, reason },
+    });
+    await sendSecurityAlertEmbed(interaction.guild, {
+      title: 'OPUS SECURITY INTEGRITY  ·  USER WHITELISTED',
+      level: 2,
+      description: [
+        `**User:** <@${user.id}> (\`${user.id}\`)`,
+        `**Scope:** \`${record.scopes.join(', ')}\``,
+        `**Expires:** ${expiresAt ? `<t:${Math.floor(expiresAt / 1000)}:R>` : '`Permanent`'}`,
+        `**By:** <@${interaction.user.id}>`,
+        `**Reason:** ${reason}`,
+      ].join('\n'),
+    });
+    await interaction.editReply(withVisibility(
+      successPayload(
+        `Whitelisted <@${user.id}> for scope \`${record.scopes.join(', ')}\` (${expiresAt ? `expires <t:${Math.floor(expiresAt / 1000)}:R>` : 'permanent'}).\nActive quarantines still override whitelist exemptions.`,
+        'OSI user whitelist updated'
+      ),
+      flags
+    ) as Parameters<typeof interaction.editReply>[0]);
+    return;
+  }
+
+  if (sub === 'whitelist-remove') {
+    const user = interaction.options.getUser('user', true);
+    const reason = interaction.options.getString('reason')?.trim() || 'Removed by Server Owner';
+    const removed = removeOsiWhitelistActor(interaction.guildId, user.id);
+    const staticExempt = getGuildConfig(interaction.guildId).osi?.exemptExecutorIds ?? [];
+    if (!removed) {
+      const note = staticExempt.includes(user.id)
+        ? ` <@${user.id}> is still whitelisted statically in \`config.json\` (\`osi.exemptExecutorIds\`).`
+        : '';
+      await interaction.editReply(withVisibility(
+        errorPayload(`<@${user.id}> is not in the dynamic OSI whitelist.${note}`),
+        flags
+      ) as Parameters<typeof interaction.editReply>[0]);
+      return;
+    }
+    recordOsiEvent({
+      guildId: interaction.guildId,
+      category: 'whitelist',
+      bucket: 'all',
+      actorId: interaction.user.id,
+      targetId: user.id,
+      severity: 2,
+      actionTaken: 'whitelist_removed',
+      details: { reason },
+    });
+    await sendSecurityAlertEmbed(interaction.guild, {
+      title: 'OPUS SECURITY INTEGRITY  ·  USER WHITELIST REMOVED',
+      level: 2,
+      description: [
+        `**User:** <@${user.id}> (\`${user.id}\`)`,
+        `**By:** <@${interaction.user.id}>`,
+        `**Reason:** ${reason}`,
+      ].join('\n'),
+    });
+    await interaction.editReply(withVisibility(
+      successPayload(
+        `Removed <@${user.id}> from the dynamic OSI whitelist.` +
+        (staticExempt.includes(user.id) ? '\nNote: This ID is still listed in static `config.json` `osi.exemptExecutorIds`.' : ''),
+        'OSI user whitelist updated'
+      ),
+      flags
+    ) as Parameters<typeof interaction.editReply>[0]);
+    return;
+  }
+
+  if (sub === 'whitelist-list') {
+    const staticExempt = getGuildConfig(interaction.guildId).osi?.exemptExecutorIds ?? [];
+    const dynamicWhitelist = listOsiWhitelistActors(interaction.guildId);
+    const blocks = [
+      [
+        '**Dynamic Whitelist (Owner-managed, instant)**',
+        dynamicWhitelist.length
+          ? dynamicWhitelist.slice(0, 20).map(r =>
+              `• <@${r.user_id}> (\`${r.user_id}\`) — \`${r.scopes.join(', ')}\` · ${r.expires_at ? `expires <t:${Math.floor(r.expires_at / 1000)}:R>` : 'permanent'}\n  _${r.reason}_`
+            ).join('\n')
+          : 'None',
+      ].join('\n'),
+      [
+        '**Static Config (`osi.exemptExecutorIds`)**',
+        staticExempt.length ? staticExempt.map(id => `• <@${id}> (\`${id}\`) — \`all\` · permanent`).join('\n') : 'None',
+      ].join('\n'),
+    ];
+    await interaction.editReply(withVisibility(buildV2Payload({
+      color: 0x57f287,
+      eyebrow: 'OPUS CLIENT  ·  OPUS SECURITY INTEGRITY',
+      title: 'OSI Whitelisted Users',
+      blocks,
+      footer: 'Owner-only · Active quarantines always override whitelist exemptions',
+    }), flags) as Parameters<typeof interaction.editReply>[0]);
   }
 }

@@ -311,7 +311,7 @@ async function incidentForDrift(member: GuildMember, before: string[], after: st
   const includeOwner = authorityIntegrityMode() === 'enforce';
   if (resolution.executorIds.length > 0) {
     const exemptChecks = await Promise.all(
-      resolution.executorIds.map(id => isOsiExemptActor(member.guild, id, member.guild.client?.user?.id, { includeOwner }))
+      resolution.executorIds.map(id => isOsiExemptActor(member.guild, id, member.guild.client?.user?.id, { includeOwner, scope: 'members' }))
     );
     if (exemptChecks.every(Boolean)) {
       putSnapshot(member.guild.id, member.id, after);
@@ -417,6 +417,14 @@ export function acceptCurrentAuthorityBaseline(guild: Guild, { epochKey = 'owner
   return { alreadyAccepted: false, members: members.length, roles: roles.length, incidents: unresolved.length, acceptedAt: now };
 }
 
+function hasUnresolvedRoleIncident(guildId: string, roleId: string): boolean {
+  return Boolean(
+    db.prepare(
+      "SELECT 1 FROM authority_incidents WHERE guild_id=? AND target_id=? AND status IN ('pending','restore_pending','restore_failed') LIMIT 1"
+    ).get(guildId, roleId)
+  );
+}
+
 export async function initializeAuthorityIntegrity(guild: Guild) {
   if (!guild || !isConfiguredGuildId(guild.id)) return null;
   if (authorityIntegrityMode() === 'off') {
@@ -448,18 +456,18 @@ export async function initializeAuthorityIntegrity(guild: Guild) {
         saveRoleSnapshot(role);
       } else {
         const audit = await fetchAuditActor(guild, AuditLogEvent.RoleCreate, role.id, { windowMs: 3600_000 });
-        if (audit.actorId && await isOsiExemptActor(guild, audit.actorId, guild.client.user?.id, { includeOwner: authorityIntegrityMode() === 'enforce' })) {
+        if (audit.actorId && await isOsiExemptActor(guild, audit.actorId, guild.client.user?.id, { includeOwner: authorityIntegrityMode() === 'enforce', scope: 'roles' })) {
           saveRoleSnapshot(role);
-        } else {
+        } else if (!hasUnresolvedRoleIncident(guild.id, role.id)) {
           const incident = await openRoleIncident(guild, role.id, 'role_created', null, liveDef, AuditLogEvent.RoleCreate);
           await alert(guild, incident, { actorId: incident.executor_id, description: 'Untracked role appeared during downtime. Founder review required.' });
         }
       }
     } else if (!sameRoleSecurityProps(expected, liveDef)) {
       const audit = await fetchAuditActor(guild, AuditLogEvent.RoleUpdate, role.id, { windowMs: 3600_000 });
-      if (audit.actorId && await isOsiExemptActor(guild, audit.actorId, guild.client.user?.id, { includeOwner: authorityIntegrityMode() === 'enforce' })) {
+      if (audit.actorId && await isOsiExemptActor(guild, audit.actorId, guild.client.user?.id, { includeOwner: authorityIntegrityMode() === 'enforce', scope: 'roles' })) {
         saveRoleSnapshot(role);
-      } else {
+      } else if (!hasUnresolvedRoleIncident(guild.id, role.id)) {
         const incident = await openRoleIncident(guild, role.id, 'role_definition', expected, liveDef, AuditLogEvent.RoleUpdate);
         await alert(guild, incident, { actorId: incident.executor_id, description: 'Role security definition drift after downtime. Manual review required.' });
       }
@@ -469,13 +477,15 @@ export async function initializeAuthorityIntegrity(guild: Guild) {
   }
   if (!baseline) {
     for (const row of db.prepare('SELECT role_id,definition_json FROM authority_role_snapshots WHERE guild_id=?').all(guild.id)) {
-      if (guild.roles.cache.has(String(row.role_id))) continue;
-      const audit = await fetchAuditActor(guild, AuditLogEvent.RoleDelete, String(row.role_id), { windowMs: 3600_000 });
-      if (audit.actorId && await isOsiExemptActor(guild, audit.actorId, guild.client.user?.id, { includeOwner: authorityIntegrityMode() === 'enforce' })) {
-        db.prepare('DELETE FROM authority_role_snapshots WHERE guild_id=? AND role_id=?').run(guild.id, String(row.role_id));
+      const missingRoleId = String(row.role_id);
+      if (guild.roles.cache.has(missingRoleId)) continue;
+      const audit = await fetchAuditActor(guild, AuditLogEvent.RoleDelete, missingRoleId, { windowMs: 3600_000 });
+      if (audit.actorId && await isOsiExemptActor(guild, audit.actorId, guild.client.user?.id, { includeOwner: authorityIntegrityMode() === 'enforce', scope: 'roles' })) {
+        db.prepare('DELETE FROM authority_role_snapshots WHERE guild_id=? AND role_id=?').run(guild.id, missingRoleId);
         continue;
       }
-      const incident = await openRoleIncident(guild, String(row.role_id), 'role_deleted', JSON.parse(String(row.definition_json)), null, AuditLogEvent.RoleDelete);
+      if (hasUnresolvedRoleIncident(guild.id, missingRoleId)) continue;
+      const incident = await openRoleIncident(guild, missingRoleId, 'role_deleted', JSON.parse(String(row.definition_json)), null, AuditLogEvent.RoleDelete);
       await alert(guild, incident, { actorId: incident.executor_id, description: 'A trusted role disappeared during downtime. Original role ID cannot be recovered.' });
     }
   }
@@ -632,7 +642,7 @@ export async function evaluateRoleDefinitionCreate(role: Role): Promise<void> {
   if (authorityIntegrityMode() === 'off' || !isConfiguredGuildId(role.guild?.id) || !readyGuilds.has(role.guild.id)) return;
   if (restoringRoleIds.has(role.id) || isInternalRoleOp(role.id) || isInternalRoleOp('__creating__') || roleSnapshot(role.guild.id, role.id)) return;
   const audit = await roleAuditActor(role.guild, role.id, AuditLogEvent.RoleCreate);
-  if (audit.actorId && await isOsiExemptActor(role.guild, audit.actorId, role.guild.client.user?.id, { includeOwner: authorityIntegrityMode() === 'enforce' })) {
+  if (audit.actorId && await isOsiExemptActor(role.guild, audit.actorId, role.guild.client.user?.id, { includeOwner: authorityIntegrityMode() === 'enforce', scope: 'roles' })) {
     saveRoleSnapshot(role);
     return;
   }
@@ -647,10 +657,11 @@ export async function evaluateRoleDefinitionDelete(role: Pick<Role, 'guild' | 'i
   if (authorityIntegrityMode() === 'off' || !isConfiguredGuildId(role.guild?.id) || !readyGuilds.has(role.guild.id)) return;
   if (restoringRoleIds.has(role.id) || isInternalRoleOp(role.id)) return;
   const audit = await roleAuditActor(role.guild, role.id, AuditLogEvent.RoleDelete);
-  if (audit.actorId && await isOsiExemptActor(role.guild, audit.actorId, role.guild.client.user?.id, { includeOwner: authorityIntegrityMode() === 'enforce' })) {
+  if (audit.actorId && await isOsiExemptActor(role.guild, audit.actorId, role.guild.client.user?.id, { includeOwner: authorityIntegrityMode() === 'enforce', scope: 'roles' })) {
     db.prepare('DELETE FROM authority_role_snapshots WHERE guild_id=? AND role_id=?').run(role.guild.id, role.id);
     return;
   }
+  if (hasUnresolvedRoleIncident(role.guild.id, role.id)) return;
   const before = roleSnapshot(role.guild.id, role.id);
   const incident = await openRoleIncident(role.guild, role.id, 'role_deleted', before, null, AuditLogEvent.RoleDelete);
   await alert(role.guild, incident, {
@@ -679,14 +690,11 @@ export async function evaluateRoleDefinitionUpdate(
     return;
   }
   const audit = await roleAuditActor(role.guild, role.id, AuditLogEvent.RoleUpdate);
-  if (audit.actorId && await isOsiExemptActor(role.guild, audit.actorId, role.guild.client.user?.id, { includeOwner: authorityIntegrityMode() === 'enforce' })) {
+  if (audit.actorId && await isOsiExemptActor(role.guild, audit.actorId, role.guild.client.user?.id, { includeOwner: authorityIntegrityMode() === 'enforce', scope: 'roles' })) {
     saveRoleSnapshot(role);
     return;
   }
-  const unresolved = db.prepare(
-    "SELECT 1 FROM authority_incidents WHERE guild_id=? AND target_id=? AND status IN ('pending','restore_pending','restore_failed') LIMIT 1"
-  ).get(role.guild.id, role.id);
-  if (unresolved) return;
+  if (hasUnresolvedRoleIncident(role.guild.id, role.id)) return;
   const incident = await openRoleIncident(role.guild, role.id, 'role_definition', before, after, AuditLogEvent.RoleUpdate);
   const me = role.guild.members.me ?? await role.guild.members.fetchMe().catch(() => null);
   const belowBot = role.id === role.guild.id || (me ? role.position < me.roles.highest.position : false);

@@ -263,7 +263,7 @@ export async function handleOsiChannelCreate(channel: GuildBasedChannel): Promis
   if (!isPersistentSnapshotCandidate(channel.guild.id, channel)) return;
 
   const audit = await fetchAuditActor(channel.guild, AuditLogEvent.ChannelCreate, channel.id, { windowMs: 15000 });
-  if (await isOsiExemptActor(channel.guild, audit.actorId, channel.guild.client?.user?.id)) {
+  if (await isOsiExemptActor(channel.guild, audit.actorId, channel.guild.client?.user?.id, { scope: 'channels' })) {
     saveChannelSnapshot(channel, channel.guild.id);
   }
 }
@@ -286,7 +286,7 @@ export async function handleOsiChannelDelete(
         : null
     );
     const audit = await fetchAuditActor(guild, AuditLogEvent.ChannelDelete, channel.id, { windowMs: 15000 });
-    if (await isOsiExemptActor(guild, audit.actorId, client.user?.id)) {
+    if (await isOsiExemptActor(guild, audit.actorId, client.user?.id, { scope: 'channels' })) {
       markChannelSnapshotDeleted(guild.id, channel.id);
       return true;
     }
@@ -385,7 +385,7 @@ export async function handleOsiChannelUpdate(
     audit = await fetchAuditActor(channel.guild, AuditLogEvent.ChannelOverwriteDelete, channel.id, { windowMs: 12000 });
   }
 
-  if (await isOsiExemptActor(channel.guild, audit.actorId, client.user?.id)) {
+  if (await isOsiExemptActor(channel.guild, audit.actorId, client.user?.id, { scope: 'channels' })) {
     saveChannelSnapshot(channel, channel.guild.id);
     return false;
   }

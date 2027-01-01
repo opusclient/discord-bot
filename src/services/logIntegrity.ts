@@ -370,7 +370,7 @@ export async function onProtectedLogMessageDeleted(message: DeletionEventMessage
     basis = 'owner_self';
   }
   const isOwner = isAuthorizedLogDeletion(actorId, ownerId);
-  const isExempt = isOwner || (actorId ? await isOsiExemptActor(guild, actorId, client?.user?.id, { includeOwner: true }) : false);
+  const isExempt = isOwner || (actorId ? await isOsiExemptActor(guild, actorId, client?.user?.id, { includeOwner: true, scope: 'logs' }) : false);
   if (isExempt) {
     if (row) markDeleted(row, {
       at: detectionTime, actorId, attribution: basis, status: isOwner ? 'owner_deleted' : 'supreme_deleted'
@@ -443,7 +443,7 @@ export async function onProtectedLogChannelDeleted(channel: GuildChannel | { id:
       type: AuditLogEvent.ChannelDelete, targetId: oldId, detectedAt
     });
     const isOwner = isAuthorizedLogDeletion(attribution.actorId, guild.ownerId);
-    const isExempt = isOwner || (attribution.actorId ? await isOsiExemptActor(guild, attribution.actorId, client?.user?.id, { includeOwner: true }) : false);
+    const isExempt = isOwner || (attribution.actorId ? await isOsiExemptActor(guild, attribution.actorId, client?.user?.id, { includeOwner: true, scope: 'logs' }) : false);
     if (isExempt) {
       recordIncident({ channelId: oldId, type: 'channel_delete', occurredAt: detectedAt,
         actorId: attribution.actorId, attribution: attribution.attribution,

@@ -46,9 +46,16 @@ const getSnapshot = (guildId, memberId) => {
   const row = db.prepare('SELECT roles_json FROM authority_member_snapshots WHERE guild_id=? AND member_id=?').get(guildId, memberId);
   return row ? JSON.parse(String(row.roles_json)) : null;
 };
-const { isOsiExemptActor, isOsiExemptExecutor } = await import('../src/services/osiCore.js');
+const {
+  isOsiExemptActor,
+  isOsiExemptExecutor,
+  isOsiWhitelistedActor,
+  listOsiWhitelistActors,
+  removeOsiWhitelistActor,
+  upsertOsiWhitelistActor,
+} = await import('../src/services/osiCore.js');
 const { onProtectedLogChannelDeleted } = await import('../src/services/logIntegrity.js');
-const { execute: executeSecurity } = await import('../src/commands/security.js');
+const { data: securityCommandData, execute: executeSecurity } = await import('../src/commands/security.js');
 
 const ownerId = '777777777777777777';
 const botId = '666666666666666666';
@@ -720,4 +727,126 @@ test('Roles strictly higher than the bot are exempt across Anti-Nuke, Structure 
   } finally {
     config.supremeAuthorityRoleId = previousSupreme;
   }
+});
+
+test('Dynamic OSI whitelist enforces scopes, TTL expiry, quarantine override, and /security whitelist commands', async () => {
+  clearAntiNukeWindows();
+  const { guild, addMember } = createMockGuild();
+  acceptCurrentAuthorityBaseline(guild, { epochKey: 'osi-whitelist-test' });
+  await initializeAuthorityIntegrity(guild);
+
+  const helperId = '500000000000000001';
+  const botTargetId = '500000000000000002';
+  addMember(helperId, [config.verifiedRoleId], false);
+
+  // Scoped whitelist: roles only
+  upsertOsiWhitelistActor({
+    guildId: guild.id,
+    userId: helperId,
+    scopes: ['roles'],
+    reason: 'Temporary role reorganization',
+    addedBy: ownerId,
+    expiresAt: Date.now() + 60_000,
+  });
+  assert.equal(isOsiWhitelistedActor(guild.id, helperId, 'roles'), true);
+  assert.equal(isOsiWhitelistedActor(guild.id, helperId, 'channels'), false);
+  assert.equal(isOsiWhitelistedActor(guild.id, helperId, 'antinuke'), false);
+  assert.equal(await isOsiExemptActor(guild, helperId, guild.client.user.id, { scope: 'roles' }), true);
+  assert.equal(await isOsiExemptActor(guild, helperId, guild.client.user.id, { scope: 'channels' }), false);
+
+  // Active quarantine always overrides whitelist
+  db.prepare(
+    "INSERT INTO osi_quarantines(guild_id,user_id,executor_id,bucket,trigger_reason,stripped_roles_json,before_roles_json,after_roles_json,status,outcome,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)"
+  ).run(guild.id, helperId, helperId, 'channelDelete', 'test', '[]', '[]', '[]', 'active', 'quarantined', Date.now(), Date.now());
+  assert.equal(isOsiWhitelistedActor(guild.id, helperId, 'roles'), false);
+  db.prepare("UPDATE osi_quarantines SET status='released' WHERE guild_id=? AND user_id=?").run(guild.id, helperId);
+  assert.equal(isOsiWhitelistedActor(guild.id, helperId, 'roles'), true);
+
+  // Expired entries are denied and pruned automatically
+  upsertOsiWhitelistActor({
+    guildId: guild.id,
+    userId: helperId,
+    scopes: ['all'],
+    reason: 'Expired entry',
+    addedBy: ownerId,
+    expiresAt: Date.now() - 1_000,
+  });
+  assert.equal(isOsiWhitelistedActor(guild.id, helperId, 'roles'), false);
+  assert.equal(listOsiWhitelistActors(guild.id).length, 0);
+
+  // Slash command registers flat subcommands without mixing groups
+  const subNames = securityCommandData.toJSON().options.map(opt => opt.name);
+  assert.ok(subNames.includes('whitelist-add'));
+  assert.ok(subNames.includes('whitelist-remove'));
+  assert.ok(subNames.includes('whitelist-list'));
+
+  const replies = [];
+  const makeInteraction = (userId, sub, opts = {}) => ({
+    guild,
+    guildId: guild.id,
+    user: { id: userId },
+    member: { roles: { cache: new Collection() } },
+    options: {
+      getSubcommand: () => sub,
+      getUser: () => opts.user ?? null,
+      getString: (name) => opts[name] ?? null,
+      getBoolean: () => false,
+    },
+    deferReply: async () => {},
+    editReply: async (payload) => { replies.push(payload); },
+  });
+
+  // Rejects bot target on whitelist-add
+  await executeSecurity(makeInteraction(ownerId, 'whitelist-add', {
+    user: { id: botTargetId, bot: true },
+    scope: 'all',
+    duration: '1h',
+    reason: 'Should fail for bots',
+  }));
+  assert.match(JSON.stringify(replies.at(-1)), /trustedBotIds/);
+
+  // Adds, lists, and removes user via /security whitelist-*
+  await executeSecurity(makeInteraction(ownerId, 'whitelist-add', {
+    user: { id: helperId, bot: false },
+    scope: 'channels',
+    duration: '1h',
+    reason: 'Channel maintenance window',
+  }));
+  assert.equal(isOsiWhitelistedActor(guild.id, helperId, 'channels'), true);
+  assert.equal(isOsiWhitelistedActor(guild.id, helperId, 'roles'), false);
+
+  await executeSecurity(makeInteraction(ownerId, 'whitelist-list'));
+  assert.match(JSON.stringify(replies.at(-1)), new RegExp(helperId));
+
+  await executeSecurity(makeInteraction(ownerId, 'whitelist-remove', {
+    user: { id: helperId, bot: false },
+    reason: 'Maintenance finished',
+  }));
+  assert.equal(isOsiWhitelistedActor(guild.id, helperId, 'channels'), false);
+  assert.equal(removeOsiWhitelistActor(guild.id, helperId), false);
+});
+
+test('initializeAuthorityIntegrity deduplicates missing role_deleted incidents across restarts', async () => {
+  clearAntiNukeWindows();
+  const { guild } = createMockGuild();
+  acceptCurrentAuthorityBaseline(guild, { epochKey: 'osi-dedupe-test' });
+  await initializeAuthorityIntegrity(guild);
+
+  const goneRoleId = '199999999999999999';
+  db.prepare(
+    'INSERT INTO authority_role_snapshots(guild_id,role_id,definition_json,updated_at) VALUES (?,?,?,?)'
+  ).run(
+    guild.id,
+    goneRoleId,
+    JSON.stringify({ name: 'Gone Bot', permissions: '8', color: 0, hoist: false, mentionable: false, position: 2, managed: true }),
+    Date.now()
+  );
+
+  await initializeAuthorityIntegrity(guild);
+  const afterFirst = db.prepare("SELECT COUNT(*) AS n FROM authority_incidents WHERE guild_id=? AND target_id=? AND status='pending'").get(guild.id, goneRoleId).n;
+  assert.equal(afterFirst, 1);
+
+  await initializeAuthorityIntegrity(guild);
+  const afterSecond = db.prepare("SELECT COUNT(*) AS n FROM authority_incidents WHERE guild_id=? AND target_id=? AND status='pending'").get(guild.id, goneRoleId).n;
+  assert.equal(afterSecond, 1);
 });

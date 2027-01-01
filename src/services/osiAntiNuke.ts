@@ -10,6 +10,7 @@ import {
   fetchAuditActor,
   getDangerousPermissionNames,
   isOsiExemptActor,
+  isOsiWhitelistedActor,
   isRoleAboveBotExecutor,
   isTrustedSupremeAuthority,
   isTrustedBotId,
@@ -479,7 +480,33 @@ export async function handleAuditLogSecurity(entry: GuildAuditLogsEntry, guild: 
 
   const executorId = entry.executorId ?? null;
   if (!executorId) return;
-  if (await isOsiExemptActor(guild, executorId, client.user?.id)) {
+  const auditScope =
+    entry.action === AuditLogEvent.RoleCreate ||
+    entry.action === AuditLogEvent.RoleUpdate ||
+    entry.action === AuditLogEvent.RoleDelete
+      ? 'roles'
+      : entry.action === AuditLogEvent.ChannelCreate ||
+        entry.action === AuditLogEvent.ChannelDelete ||
+        entry.action === AuditLogEvent.ChannelOverwriteCreate ||
+        entry.action === AuditLogEvent.ChannelOverwriteUpdate ||
+        entry.action === AuditLogEvent.ChannelOverwriteDelete
+        ? 'channels'
+        : entry.action === AuditLogEvent.MemberRoleUpdate
+          ? 'members'
+          : 'antinuke';
+  if (await isOsiExemptActor(guild, executorId, client.user?.id, { scope: auditScope })) {
+    if (executorId !== client.user?.id && executorId !== guild.ownerId && isOsiWhitelistedActor(guild.id, executorId, auditScope)) {
+      recordOsiEvent({
+        guildId: guild.id,
+        category: 'whitelist',
+        bucket: auditScope,
+        actorId: executorId,
+        targetId: entry.targetId ?? null,
+        severity: 1,
+        actionTaken: 'whitelisted_action_allowed',
+        details: { auditId: entry.id, action: entry.action, scope: auditScope },
+      });
+    }
     if (executorId !== client.user?.id && entry.action === AuditLogEvent.MemberRoleUpdate && entry.targetId) {
       const addedIds = (entry.changes ?? [])
         .filter(change => change.key === '$add')
@@ -619,7 +646,7 @@ export async function handleBotJoinSecurity(member: GuildMember, client: Client)
   if (osiMode() === 'off' || isTrustedBotId(member.guild, member.id)) return false;
 
   const audit = await fetchAuditActor(member.guild, AuditLogEvent.BotAdd, member.id, { windowMs: 20000 });
-  if (audit.actorId && await isOsiExemptActor(member.guild, audit.actorId, client.user?.id)) {
+  if (audit.actorId && await isOsiExemptActor(member.guild, audit.actorId, client.user?.id, { scope: 'antinuke' })) {
     return false;
   }
   const outcome = await banUnapprovedBot(member.guild, member.id, audit.actorId);

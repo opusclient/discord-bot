@@ -7,6 +7,28 @@ import type { RoleConfiguration } from './authorityDecisions.js';
 
 export type OsiMode = 'off' | 'monitor' | 'enforce';
 
+export type OsiWhitelistScope = 'all' | 'roles' | 'channels' | 'members' | 'logs' | 'antinuke';
+
+export const OSI_WHITELIST_SCOPES: OsiWhitelistScope[] = [
+  'all',
+  'roles',
+  'channels',
+  'members',
+  'logs',
+  'antinuke',
+];
+
+export type OsiWhitelistRecord = {
+  guild_id: string;
+  user_id: string;
+  scopes: OsiWhitelistScope[];
+  reason: string;
+  added_by: string;
+  expires_at: number | null;
+  created_at: number;
+  updated_at: number;
+};
+
 export const SECURITY_ALERT_CHANNEL_NAME = 'security-alerts';
 
 export const DANGEROUS_ROLE_PERMISSION_NAMES: Array<keyof typeof PermissionFlagsBits> = [
@@ -138,6 +160,18 @@ db.exec(`
     created_at INTEGER NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_osi_events_guild_time ON osi_security_events(guild_id, created_at DESC);
+  CREATE TABLE IF NOT EXISTS osi_whitelisted_actors (
+    guild_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    scopes_json TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    added_by TEXT NOT NULL,
+    expires_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (guild_id, user_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_osi_whitelist_expiry ON osi_whitelisted_actors(guild_id, expires_at);
 `);
 
 export const store = new AuthorityDecisionStore(db);
@@ -330,36 +364,154 @@ export async function isRoleAboveBotExecutor(guild: Guild | OsiActorGuildLike, a
   return highestActorRolePosition(g.id, member) > botHighest;
 }
 
+function normalizeWhitelistScopes(scopes: Iterable<string> | null | undefined): OsiWhitelistScope[] {
+  const valid = new Set<string>(OSI_WHITELIST_SCOPES);
+  const picked = [...new Set(Array.from(scopes ?? [], s => String(s).trim().toLowerCase()))]
+    .filter((s): s is OsiWhitelistScope => valid.has(s));
+  if (!picked.length || picked.includes('all')) return ['all'];
+  return picked;
+}
+
+export function parseWhitelistDurationMs(duration: string | null | undefined): number | null {
+  const raw = String(duration ?? 'permanent').trim().toLowerCase();
+  if (!raw || raw === 'perm' || raw === 'permanent' || raw === 'none') return null;
+  const table: Record<string, number> = {
+    '15m': 15 * 60_000,
+    '1h': 60 * 60_000,
+    '6h': 6 * 60 * 60_000,
+    '24h': 24 * 60 * 60_000,
+    '1d': 24 * 60 * 60_000,
+    '7d': 7 * 24 * 60 * 60_000,
+  };
+  if (raw in table) return table[raw];
+  throw new Error(`Unsupported whitelist duration: ${raw}`);
+}
+
+export function upsertOsiWhitelistActor(input: {
+  guildId: string;
+  userId: string;
+  scopes?: OsiWhitelistScope[];
+  reason: string;
+  addedBy: string;
+  expiresAt?: number | null;
+}): OsiWhitelistRecord {
+  const now = Date.now();
+  const scopes = normalizeWhitelistScopes(input.scopes);
+  const reason = String(input.reason ?? '').trim().slice(0, 300) || 'Owner whitelist';
+  const expiresAt = typeof input.expiresAt === 'number' && Number.isFinite(input.expiresAt) ? Math.floor(input.expiresAt) : null;
+  db.prepare(`
+    INSERT INTO osi_whitelisted_actors(guild_id, user_id, scopes_json, reason, added_by, expires_at, created_at, updated_at)
+    VALUES (?,?,?,?,?,?,?,?)
+    ON CONFLICT(guild_id, user_id) DO UPDATE SET
+      scopes_json=excluded.scopes_json,
+      reason=excluded.reason,
+      added_by=excluded.added_by,
+      expires_at=excluded.expires_at,
+      updated_at=excluded.updated_at
+  `).run(input.guildId, input.userId, JSON.stringify(scopes), reason, input.addedBy, expiresAt, now, now);
+  return {
+    guild_id: input.guildId,
+    user_id: input.userId,
+    scopes,
+    reason,
+    added_by: input.addedBy,
+    expires_at: expiresAt,
+    created_at: now,
+    updated_at: now,
+  };
+}
+
+export function removeOsiWhitelistActor(guildId: string, userId: string): boolean {
+  const res = db.prepare('DELETE FROM osi_whitelisted_actors WHERE guild_id=? AND user_id=?').run(guildId, userId);
+  return Number(res.changes ?? 0) > 0;
+}
+
+export function listOsiWhitelistActors(guildId: string, { now = Date.now(), pruneExpired = true }: { now?: number; pruneExpired?: boolean } = {}): OsiWhitelistRecord[] {
+  if (pruneExpired) {
+    db.prepare('DELETE FROM osi_whitelisted_actors WHERE guild_id=? AND expires_at IS NOT NULL AND expires_at <= ?').run(guildId, now);
+  }
+  const rows = db.prepare(
+    'SELECT guild_id, user_id, scopes_json, reason, added_by, expires_at, created_at, updated_at FROM osi_whitelisted_actors WHERE guild_id=? AND (expires_at IS NULL OR expires_at > ?) ORDER BY updated_at DESC'
+  ).all(guildId, now);
+  return rows.map(row => {
+    let scopes: OsiWhitelistScope[] = ['all'];
+    try {
+      scopes = normalizeWhitelistScopes(JSON.parse(String(row.scopes_json)));
+    } catch {
+      scopes = ['all'];
+    }
+    return {
+      guild_id: String(row.guild_id),
+      user_id: String(row.user_id),
+      scopes,
+      reason: String(row.reason),
+      added_by: String(row.added_by),
+      expires_at: row.expires_at === null || row.expires_at === undefined ? null : Number(row.expires_at),
+      created_at: Number(row.created_at),
+      updated_at: Number(row.updated_at),
+    };
+  });
+}
+
+export function isOsiWhitelistedActor(
+  guildId: string | undefined,
+  actorId: string | null | undefined,
+  scope: OsiWhitelistScope = 'all',
+  now: number = Date.now()
+): boolean {
+  if (!guildId || !actorId) return false;
+  // Quarantined actors can never bypass OSI through static or dynamic whitelists.
+  if (hasActiveOsiQuarantine(guildId, actorId)) return false;
+  if ((getGuildConfig(guildId).osi?.exemptExecutorIds ?? []).includes(actorId)) return true;
+  const row = db.prepare(
+    'SELECT scopes_json, expires_at FROM osi_whitelisted_actors WHERE guild_id=? AND user_id=?'
+  ).get(guildId, actorId);
+  if (!row) return false;
+  if (row.expires_at !== null && row.expires_at !== undefined && Number(row.expires_at) <= now) {
+    db.prepare('DELETE FROM osi_whitelisted_actors WHERE guild_id=? AND user_id=?').run(guildId, actorId);
+    return false;
+  }
+  let scopes: OsiWhitelistScope[] = ['all'];
+  try {
+    scopes = normalizeWhitelistScopes(JSON.parse(String(row.scopes_json)));
+  } catch {
+    scopes = ['all'];
+  }
+  return scopes.includes('all') || scopes.includes(scope);
+}
+
 export function isOsiExemptExecutor(
   guild: Guild | OsiActorGuildLike,
   actorId: string | null | undefined,
-  clientId?: string | null
+  clientId?: string | null,
+  scope: OsiWhitelistScope = 'all'
 ): boolean {
   const g = asActorGuild(guild);
   if (!actorId) return false;
   const selfId = clientId ?? g.client?.user?.id ?? null;
   if (actorId === g.ownerId || (selfId && actorId === selfId)) return true;
-  if ((getGuildConfig(g.id).osi?.exemptExecutorIds ?? []).includes(actorId)) return true;
+  if (isOsiWhitelistedActor(g.id, actorId, scope)) return true;
   return hasCachedRoleAboveBot(g, actorId);
 }
 
 /**
  * Async exemption check resolving live Discord role hierarchy (roles strictly above bot's highest role)
- * alongside owner, self-bot, and configured exempt executor IDs.
+ * alongside owner, self-bot, static exemptExecutorIds, and dynamic scoped/timed whitelist entries.
  */
 export async function isOsiExemptActor(
   guild: Guild | OsiActorGuildLike,
   actorId: string | null | undefined,
   clientId?: string | null,
-  options?: { includeOwner?: boolean }
+  options?: { includeOwner?: boolean; scope?: OsiWhitelistScope }
 ): Promise<boolean> {
   const g = asActorGuild(guild);
   if (!actorId) return false;
   const includeOwner = options?.includeOwner ?? true;
+  const scope = options?.scope ?? 'all';
   const selfId = clientId ?? g.client?.user?.id ?? null;
   if (selfId && actorId === selfId) return true;
   if (includeOwner && actorId === g.ownerId) return true;
-  if ((getGuildConfig(g.id).osi?.exemptExecutorIds ?? []).includes(actorId)) return true;
+  if (isOsiWhitelistedActor(g.id, actorId, scope)) return true;
   return isRoleAboveBotExecutor(g, actorId);
 }
 
